@@ -57,7 +57,7 @@ export function ColumnRemapSection({
       title='Column Remap'
       toolbar={
         <Tooltip>
-          <Button isPending={autoMapStatus === 'mapping'} size='sm' variant='secondary' onPress={onAutoMap}>
+          <Button fullWidth isPending={autoMapStatus === 'mapping'} size='sm' variant='secondary' onPress={onAutoMap}>
             {autoMapStatus === 'mapping' ? (
               <Spinner color='currentColor' size='sm' />
             ) : autoMapStatus === 'done' ? (
@@ -258,7 +258,7 @@ function ColumnMapRow({
             <Alert.Title className='flex items-start gap-1'>
               <AlertStatusIcon />
               <span>
-                Cross-Input Collision: <span className='font-mono font-bold'>{originName}</span> also exists on{' '}
+                Cross-Input Collision: <span className='font-mono font-bold break-all'>{originName}</span> also exists on{' '}
                 {singleCollision ? (
                   <>
                     another input of{' '}
@@ -289,7 +289,7 @@ function ColumnMapRow({
               </span>
             </Alert.Title>
             <Alert.Description>
-              Remapping will rewrite every reference to <span className='font-mono font-medium'>{originName}</span> in the
+              Remapping will rewrite every reference to <span className='font-mono font-medium break-all'>{originName}</span> in the
               affected dataflow
               {collisionByDataflow.length === 1 ? '' : 's'}, including refs that came from{' '}
               {collisionByDataflow.length === 1

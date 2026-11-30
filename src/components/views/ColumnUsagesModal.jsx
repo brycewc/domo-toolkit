@@ -56,8 +56,8 @@ export function ColumnUsagesModal({ cardsById, columnName, items, origin, total,
               <IconX />
             </Modal.CloseTrigger>
             <Modal.Header>
-              <Modal.Heading className='flex flex-col gap-1 truncate pr-6'>
-                <span className='font-mono'>{columnName}</span>
+              <Modal.Heading className='flex min-w-0 flex-col gap-1 pr-8'>
+                <span className='font-mono break-all'>{columnName}</span>
                 <Description>
                   Referenced by {items.length} of {total} {totalLabel}
                   {total === 1 ? '' : 's'}.

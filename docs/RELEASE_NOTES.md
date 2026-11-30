@@ -39,5 +39,6 @@
 - Exporting the activity log while using the DomoStats dataset now fills in the Source columns.
 - Manage Card Owners now shows how many owners each card has.
 - Manage Tags now marks datasets whose tags couldn't be read and says why they can't be selected.
+- Migrate Content's cross-input collision warning and column references dialog now wrap a long column name instead of running it off the screen.
 
 - Deleting a dataset or dataflow now requires a hold when a Jupyter Workspace uses a dataset the delete removes.
