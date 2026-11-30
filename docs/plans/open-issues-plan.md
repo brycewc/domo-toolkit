@@ -338,11 +338,11 @@ Each of these lands as its own commit with its own release-note check, not under
    - `updateDatasetFunctions` throws without `status` (#6, 1.2). **Done.** Its error now carries `status` and `retryAfter`, and so does `getFunctionTemplate`'s. Messages are unchanged.
    - `hydrateFunctionTemplates` drops failed reads silently (#6). **Done.** It returns `{ failures, templates }`, with `failures` a map of id to the read's error (carrying `status`). The seven existing callers destructure `templates` and keep treating a missing template as before. #6's fresh read can now use it, reporting `failures` as "Couldn't read the current formula.".
    - `getCardsByIds` drops unresolved IDs (documented behavior, which #8 and #9 both work around through their missing-card handling). **Left as is.** Absence is the documented contract and its eight callers rely on the array shape; a caller that needs the misses diffs the requested IDs against the result, as #9's `getCardsForContext` does with `missingIds`.
-6. **`DataListItem.metadata` is never rendered** (found in this reconciliation). **Deferred to #9 commit A.** It is documented as display text, and two shipped views write status text into it that users never see:
-   - `ManageTagsView.jsx` sets "Tags unavailable" on unreadable objects (shipped in v1.5.0).
-   - `ManageCardOwnersView.jsx` sets "N owners" or "Owners unavailable" on each card (shipped in v1.6.0). Unreadable cards are muted, so that case is partly signaled.
+6. **`DataListItem.metadata` is never rendered** (found in this reconciliation). **Done.** It was documented as display text, and two shipped views wrote status text into it that users never saw:
+   - `ManageTagsView.jsx` set "Tags unavailable" on unreadable objects (shipped in v1.5.0).
+   - `ManageCardOwnersView.jsx` set "N owners" or "Owners unavailable" on each card (shipped in v1.6.0). Unreadable cards were muted with an unselectable tooltip, so that case was already signaled.
 
-   The `fromDomoObject` (`ID: 123`) and `createGroup` (`N items`) defaults are never shown either. Once commit A adds `renderItemDetail`, both views pass it to render their status line, and the `DataListItem.metadata` and DataList `props.item.metadata` JSDoc is corrected in the same change. Unlike the rest of commit A this is user-visible, so it gets its own commit and a Bug Fixes note.
+   The `fromDomoObject` (`ID: 123`) and `createGroup` (`N items`) defaults are never shown either. Commit A corrected the `metadata` JSDoc. The follow-up commit stopped both views writing `metadata`: Manage Tags mutes an unreadable dataset and explains it on a `renderItemDetail` line, and Manage Card Owners shows the owner count as the row's inline `(N owners)` count rather than a second line on every row. Logged under Bug Fixes.
 
 ## Appendix: writes made on domo.domo.com during planning
 

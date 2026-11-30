@@ -201,7 +201,7 @@ export function ManageTagsView({ currentContext = null, instance = null, onBackT
     for (const o of objects) byRole[o.role].push(o);
     const toLeaf = (o) => {
       const item = DataListItem.fromDomoObject(o.domoObject, { label: o.name });
-      if (!o.readable) item.metadata = 'Tags unavailable';
+      item.muted = !o.readable;
       return item;
     };
     const groups = [];
@@ -223,6 +223,13 @@ export function ManageTagsView({ currentContext = null, instance = null, onBackT
   const isSelectable = useCallback(
     (item) => (item.isVirtualParent ? (groupChildren[item.id]?.length || 0) > 0 : readableIds.has(item.id)),
     [groupChildren, readableIds]
+  );
+  const renderUnreadableNote = useCallback(
+    (item) =>
+      readableIds.has(item.id) ? null : (
+        <span className='text-xs text-muted'>Couldn't read this dataset's tags, so it can't be tagged here.</span>
+      ),
+    [readableIds]
   );
 
   // CheckboxGroup hands back the full new set. Cascade any group toggle down to
@@ -555,6 +562,7 @@ export function ManageTagsView({ currentContext = null, instance = null, onBackT
       items={dataListItems}
       objectId={objectId}
       objectType='DATAFLOW_TYPE'
+      renderItemDetail={renderUnreadableNote}
       selectAll={selectAllControl}
       selectedIds={selectedIds}
       subject={dataflowName}

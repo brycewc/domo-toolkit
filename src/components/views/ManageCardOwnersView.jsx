@@ -179,11 +179,10 @@ export function ManageCardOwnersView({ instance = null, onBackToDefault = null, 
     () =>
       cards.map((card) => {
         const item = DataListItem.fromDomoObject(new DomoObject('CARD', card.id, origin, { name: card.name }), {
+          count: card.readable ? card.owners.length : undefined,
+          countLabel: card.owners.length === 1 ? 'owner' : 'owners',
           label: card.name
         });
-        item.metadata = card.readable
-          ? `${card.owners.length} owner${card.owners.length === 1 ? '' : 's'}`
-          : 'Owners unavailable';
         item.muted = !card.readable;
         return item;
       }),

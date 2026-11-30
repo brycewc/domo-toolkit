@@ -37,5 +37,7 @@
 - Get App Cards and Get Worksheet Cards no longer silently leave out a page that failed to load, and flag it in the list instead.
 - Get Card Pages and Get Beast Modes for a whole app or worksheet now warn when a page's cards could not be loaded.
 - Exporting the activity log while using the DomoStats dataset now fills in the Source columns.
+- Manage Card Owners now shows how many owners each card has.
+- Manage Tags now marks datasets whose tags couldn't be read and says why they can't be selected.
 
 - Deleting a dataset or dataflow now requires a hold when a Jupyter Workspace uses a dataset the delete removes.
