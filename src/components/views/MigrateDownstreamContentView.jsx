@@ -1534,17 +1534,39 @@ export function MigrateDownstreamContentView({
 
   const hasMismatches = comparison && !comparison.compatible;
 
+  // The scan only re-runs on entering this page, so everything read from it is
+  // narrowed to the live selection, letting an exclusion here take effect at once.
+  const isLeafSelected = useCallback((typeKey, id) => selectedIds.has(leafSelectionId(typeKey, id)), [selectedIds]);
+
   // SQL dataflows (Redshift/MySQL) whose SQL references origin in a shape we
   // can't auto-remap (origin SELECT *, an unsupported engine). These get an
   // honest "review manually" note instead of the old false "all clear".
-  const sqlDataflowWarnings = scanResult?.dataflowSqlWarnings || [];
+  const sqlDataflowWarnings = useMemo(
+    () => (scanResult?.dataflowSqlWarnings || []).filter((w) => isLeafSelected('dataflows', w.id)),
+    [isLeafSelected, scanResult]
+  );
   // Magic ETL dataflows with a Python/R script tile that references a column the
   // user could remap. The script body can't be auto-rewritten, so it's flagged
   // for the user to update by hand.
-  const scriptDataflowWarnings = scanResult?.dataflowScriptWarnings || [];
+  const scriptDataflowWarnings = useMemo(
+    () => (scanResult?.dataflowScriptWarnings || []).filter((w) => isLeafSelected('dataflows', w.id)),
+    [isLeafSelected, scanResult]
+  );
   // Fusion views whose origin columns appear inside computed expressions: the
   // simple refs are remapped automatically, but the computation may need a look.
-  const viewFusionWarnings = scanResult?.viewFusionWarnings || [];
+  const viewFusionWarnings = useMemo(
+    () => (scanResult?.viewFusionWarnings || []).filter((w) => isLeafSelected('datasets', w.id)),
+    [isLeafSelected, scanResult]
+  );
+
+  const selectedDataflowCollisions = useMemo(() => {
+    const out = new Map();
+    for (const [name, collisions] of scanResult?.dataflowCollisions || []) {
+      const selected = collisions.filter((c) => isLeafSelected('dataflows', c.dataflowId));
+      if (selected.length > 0) out.set(name, selected);
+    }
+    return out;
+  }, [isLeafSelected, scanResult]);
 
   // Columns that are BOTH used by selected content AND missing/changed in the
   // target schema. The intersection is what the user has to decide about;
@@ -1559,20 +1581,22 @@ export function MigrateDownstreamContentView({
     const targetIndex = indexColumnNames(targetColumns.map((c) => c.name));
     const referenced = scanResult.byColumn || new Map();
     const out = [];
-    for (const [colName, items] of referenced.entries()) {
+    for (const [colName, allItems] of referenced.entries()) {
+      const items = allItems.filter((it) => isLeafSelected(it.type, it.id));
+      if (items.length === 0) continue;
       const mismatched = resolveColumnName(colName, mismatchedIndex);
       if (mismatched) {
         out.push({ items, name: colName, type: typeByName.get(mismatched) ?? null });
         continue;
       }
       // Gated on the target columns having loaded, or an empty set flags them all.
-      if (targetIndex.size > 0 && !resolveColumnName(colName, targetIndex) && isBrokenColumnReference(colName, items)) {
+      if (targetIndex.size > 0 && !resolveColumnName(colName, targetIndex) && isBrokenColumnReference(colName, allItems)) {
         out.push({ items, name: colName, type: null });
       }
     }
     out.sort((a, b) => a.name.localeCompare(b.name));
     return out;
-  }, [comparison, hasMismatches, scanResult, targetColumns]);
+  }, [comparison, hasMismatches, isLeafSelected, scanResult, targetColumns]);
 
   const unmappedColumnCount = useMemo(
     () => usedUnmappedColumns.filter((c) => columnMap[c.name] == null).length,
@@ -1838,6 +1862,18 @@ export function MigrateDownstreamContentView({
     },
     [bmRefGraph, scopedResults, selectedIds]
   );
+
+  const applySelectionDelta = useCallback(
+    ({ add = [], remove = [] }) => {
+      const next = new Set(selectedIds);
+      for (const id of remove) next.delete(id);
+      for (const id of add) next.add(id);
+      handleSelectionChange(next);
+    },
+    [handleSelectionChange, selectedIds]
+  );
+  const excludeItems = useCallback((ids) => applySelectionDelta({ remove: ids }), [applySelectionDelta]);
+  const isSelectedId = useCallback((id) => selectedIds.has(id), [selectedIds]);
 
   const subtextNode = useMemo(() => {
     if (isTransferring) {
@@ -2629,6 +2665,7 @@ export function MigrateDownstreamContentView({
               <ReconciliationWarnings
                 appColumnCollisions={appColumnCollisions}
                 hasMismatches={hasMismatches}
+                isExcludeDisabled={isTransferring}
                 isScanning={isScanning}
                 jupyterColumnWarnings={jupyterColumnWarnings}
                 mergeableDataflows={mergeableDataflows}
@@ -2641,24 +2678,30 @@ export function MigrateDownstreamContentView({
                 unrepointableDatasets={unrepointableDatasets}
                 usedUnmappedColumns={usedUnmappedColumns}
                 viewFusionWarnings={viewFusionWarnings}
+                onExclude={excludeItems}
               />
 
               {hasMismatches && !isScanning && scanResult && (
                 <ColumnRemapSection
+                  allDataflowCollisions={scanResult?.dataflowCollisions}
+                  allUsagesByColumn={scanResult?.byColumn}
                   autoMapStatus={autoMapStatus}
                   cardOnlyColumnNames={cardOnlyColumnNames}
                   cardsById={cardsById}
                   columnMap={columnMap}
-                  dataflowCollisions={scanResult?.dataflowCollisions}
+                  dataflowCollisions={selectedDataflowCollisions}
                   droppableColumnNames={droppableColumnNames}
+                  getItemLock={getItemLock}
+                  isSelected={isSelectedId}
+                  isSelectionDisabled={isTransferring}
                   origin={origin}
                   rows={usedUnmappedColumns}
                   status={columnRemapStatus}
                   targetBeastModes={targetBeastModes}
                   targetColumns={targetColumns}
-                  totalSelected={totalSelected}
                   onAutoMap={handleAutoMapClick}
                   onColumnChoice={handleColumnChoice}
+                  onToggleItems={applySelectionDelta}
                 />
               )}
 
@@ -3036,10 +3079,6 @@ function buildScopeSections({ locationIdsByCardId, locations }, results) {
     .map((section) => ({ ...section, options: section.options.sort(byLabel) }));
 }
 
-// Info-icon modal listing the dataflows whose other inputs collide on the
-// origin column name, each linking to the dataflow. Mirrors ColumnUsagesModal,
-// shown when the collision spans more than one dataflow (a single one links
-// inline).
 function countChip(count, suffix, color = 'warning') {
   return { color, label: `${count} ${suffix}` };
 }

@@ -1,5 +1,5 @@
 import { Button, Description, Modal, Tooltip } from '@heroui/react';
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 
 import { DataList } from '@/components/views/DataList';
 import { DataListItem } from '@/models/DataListItem';
@@ -21,71 +21,176 @@ const TYPE_KEY_TO_DOMO_TYPE = {
   datasets: 'DATA_SOURCE'
 };
 
-// Info-icon modal listing every piece of content that references a column,
-// grouped by type via a read-only DataList. Cards nest their drills (with the
-// drill icon); a card shown only because a drill under it uses the column is
-// marked muted with an explanatory legend at the top. The info icon itself is
-// the modal trigger (React Aria wires onPress through the Modal's DialogTrigger).
-// `items` are the column's usages ({ id, name, type }); `cardsById` resolves a
-// drill's parent and metadata. `total`/`totalLabel` form the "referenced by N of
-// M" denominator (e.g. "selected item", "downstream item").
-export function ColumnUsagesModal({ cardsById, columnName, items, origin, total, totalLabel = 'selected item' }) {
+// Group rows are namespaced so the owning view never reads them as its own
+// type-group keys, which select every item of that type.
+const GROUP_ID_PREFIX = 'usage:';
+
+// Separate from the modal so the modal can outlive the row that opened it.
+export function ColumnUsagesButton({ columnName, onPress }) {
+  return (
+    <Tooltip delay={300}>
+      <Button
+        isIconOnly
+        aria-label={`Show where ${columnName} is used`}
+        className='size-4 min-h-0 p-0 text-muted hover:text-foreground'
+        size='sm'
+        variant='ghost'
+        onPress={onPress}
+      >
+        <IconInfoCircle className='size-3.5' />
+      </Button>
+      <Tooltip.Content className='max-w-60'>Click to view what objects reference this column</Tooltip.Content>
+    </Tooltip>
+  );
+}
+
+// `onToggleItems({ add, remove })` receives `${type}:${id}` leaf ids, the ids
+// both views select by. Without it the list is read-only.
+export function ColumnUsagesModal({
+  cardsById,
+  columnName,
+  getItemLock,
+  isOpen,
+  isSelected,
+  isSelectionDisabled = false,
+  items,
+  onOpenChange,
+  onToggleItems,
+  origin,
+  total,
+  totalLabel = 'selected item'
+}) {
+  const selectable = Boolean(onToggleItems) && !isSelectionDisabled;
+  const usages = useMemo(() => items || [], [items]);
+
   const {
     expandedIds,
     hasIndirectCards,
-    items: usageItems
-  } = useMemo(() => buildColumnUsageTree(items, cardsById, origin), [cardsById, items, origin]);
+    indirectIds,
+    items: baseItems
+  } = useMemo(() => buildColumnUsageTree(usages, cardsById, origin), [cardsById, origin, usages]);
+
+  const leavesByGroup = useMemo(() => {
+    const m = new Map();
+    for (const group of baseItems) m.set(group.id, collectLeaves(group.children, indirectIds));
+    return m;
+  }, [baseItems, indirectIds]);
+
+  const selectedLeafIds = useMemo(() => {
+    const ids = new Set();
+    if (!isSelected) return ids;
+    for (const leaves of leavesByGroup.values()) {
+      for (const leaf of leaves) if (isSelected(leaf.id)) ids.add(leaf.id);
+    }
+    return ids;
+  }, [isSelected, leavesByGroup]);
+
+  const usageItems = useMemo(() => {
+    if (!onToggleItems) return baseItems;
+    const muteExcluded = (item) =>
+      Object.assign(Object.create(Object.getPrototypeOf(item)), item, {
+        children: item.children?.map(muteExcluded),
+        muted: item.isVirtualParent || indirectIds.has(item.id) ? item.muted : !selectedLeafIds.has(item.id)
+      });
+    return baseItems.map(muteExcluded);
+  }, [baseItems, indirectIds, onToggleItems, selectedLeafIds]);
+
+  const checkboxValue = useMemo(() => {
+    const value = new Set(selectedLeafIds);
+    for (const [groupId, leaves] of leavesByGroup) {
+      if (leaves.length > 0 && leaves.every((leaf) => selectedLeafIds.has(leaf.id))) value.add(groupId);
+    }
+    return value;
+  }, [leavesByGroup, selectedLeafIds]);
+
+  const handleSelectionChange = useCallback(
+    (incoming) => {
+      const add = new Set();
+      const remove = new Set();
+      for (const id of incoming) {
+        if (checkboxValue.has(id)) continue;
+        if (leavesByGroup.has(id)) for (const leaf of leavesByGroup.get(id)) add.add(leaf.id);
+        else add.add(id);
+      }
+      for (const id of checkboxValue) {
+        if (incoming.has(id)) continue;
+        if (leavesByGroup.has(id)) for (const leaf of leavesByGroup.get(id)) remove.add(leaf.id);
+        else remove.add(id);
+      }
+      for (const id of add) remove.delete(id);
+      onToggleItems?.({ add: [...add], remove: [...remove] });
+    },
+    [checkboxValue, leavesByGroup, onToggleItems]
+  );
+
+  const isItemSelectable = useCallback(
+    (item) => {
+      if (indirectIds.has(item.id)) return false;
+      if (item.isVirtualParent) return (leavesByGroup.get(item.id) || []).length > 0;
+      return true;
+    },
+    [indirectIds, leavesByGroup]
+  );
+
+  // A group locks once every leaf under it is locked, since its toggle then has
+  // nothing left to change. The view's own lock only knows its own rows.
+  const getUsageLock = useCallback(
+    (item) => {
+      if (!getItemLock) return null;
+      if (!item.isVirtualParent) return getItemLock(item);
+      const leaves = leavesByGroup.get(item.id) || [];
+      if (leaves.length === 0 || !leaves.every((leaf) => getItemLock(leaf)?.locked)) return null;
+      return { locked: true, tooltip: 'Every item here has to migrate' };
+    },
+    [getItemLock, leavesByGroup]
+  );
+
+  const selectedCount = selectedLeafIds.size;
+  const pluralLabel = (n) => `${totalLabel}${n === 1 ? '' : 's'}`;
+
   return (
-    <Modal>
-      <Tooltip delay={300}>
-        <Button
-          isIconOnly
-          aria-label={`Show where ${columnName} is used`}
-          className='size-4 min-h-0 p-0 text-muted hover:text-foreground'
-          size='sm'
-          variant='ghost'
-        >
-          <IconInfoCircle className='size-3.5' />
-        </Button>
-        <Tooltip.Content className='max-w-60'>Click to view what objects reference this column</Tooltip.Content>
-      </Tooltip>
-      <Modal.Backdrop>
-        <Modal.Container className='p-1' placement='center' scroll='outside'>
-          <Modal.Dialog className='p-2 pt-3'>
-            <Modal.CloseTrigger className='absolute top-2 right-2' variant='ghost'>
-              <IconX />
-            </Modal.CloseTrigger>
-            <Modal.Header>
-              <Modal.Heading className='flex min-w-0 flex-col gap-1 pr-8'>
-                <span className='font-mono break-all'>{columnName}</span>
-                <Description>
-                  Referenced by {items.length} of {total} {totalLabel}
-                  {total === 1 ? '' : 's'}.
-                </Description>
-              </Modal.Heading>
-            </Modal.Header>
-            <Modal.Body className='flex max-h-[60vh] min-h-0 flex-col overflow-hidden text-foreground'>
-              {hasIndirectCards && (
-                <p className='mb-2 shrink-0 text-xs text-muted'>
-                  <span className='mr-1 inline-flex align-text-bottom text-accent'>
-                    <IconInfoCircle className='size-3.5 shrink-0' />
-                  </span>
-                  This card doesn't use the column directly; one of its drill views does.
-                </p>
-              )}
-              <DataList
-                allowsMultipleExpanded
-                fillHeight
-                defaultExpandedIds={expandedIds}
-                items={usageItems}
-                showActions={false}
-                variant='transparent'
-              />
-            </Modal.Body>
-          </Modal.Dialog>
-        </Modal.Container>
-      </Modal.Backdrop>
-    </Modal>
+    <Modal.Backdrop isOpen={isOpen} onOpenChange={onOpenChange}>
+      <Modal.Container className='p-1' placement='center' scroll='outside'>
+        <Modal.Dialog className='p-2 pt-3'>
+          <Modal.CloseTrigger className='absolute top-2 right-2' variant='ghost'>
+            <IconX />
+          </Modal.CloseTrigger>
+          <Modal.Header>
+            <Modal.Heading className='flex min-w-0 flex-col gap-1 pr-8'>
+              <span className='font-mono break-all'>{columnName}</span>
+              <Description>
+                {onToggleItems
+                  ? `Referenced by ${usages.length} ${pluralLabel(usages.length)}, ${selectedCount} selected.`
+                  : `Referenced by ${usages.length} of ${total} ${pluralLabel(total)}.`}
+              </Description>
+            </Modal.Heading>
+          </Modal.Header>
+          <Modal.Body className='flex max-h-[60vh] min-h-0 flex-col overflow-hidden text-foreground'>
+            {hasIndirectCards && (
+              <p className='mb-2 shrink-0 text-xs text-muted'>
+                <span className='mr-1 inline-flex align-text-bottom text-accent'>
+                  <IconInfoCircle className='size-3.5 shrink-0' />
+                </span>
+                This card doesn't use the column directly; one of its drill views does.
+              </p>
+            )}
+            <DataList
+              allowsMultipleExpanded
+              fillHeight
+              defaultExpandedIds={expandedIds}
+              getItemLock={selectable ? getUsageLock : undefined}
+              isSelectable={selectable ? isItemSelectable : undefined}
+              items={usageItems}
+              selectedIds={selectable ? checkboxValue : undefined}
+              selectionMode={selectable}
+              showActions={false}
+              variant='transparent'
+              onSelectionChange={selectable ? handleSelectionChange : undefined}
+            />
+          </Modal.Body>
+        </Modal.Dialog>
+      </Modal.Container>
+    </Modal.Backdrop>
   );
 }
 
@@ -132,12 +237,12 @@ function buildCardUsageGroups(cardItems, cardsById) {
 // Builds the DataList tree for the column-usages modal: a virtual-parent group
 // per content type, with card-type usages nested (drills under their parent
 // card). A card present only because a drill under it uses the column carries a
-// muted/legend marker (and stays a non-link); `hasIndirectCards` flags whether
-// any exist so the modal can show the matching legend. Also returns the ids to
-// expand by default so the modal shows every usage at once.
+// muted/legend marker (and stays a non-link); its id lands in `indirectIds` so
+// it gets no checkbox. Also returns the ids to expand by default so the modal
+// shows every usage at once.
 function buildColumnUsageTree(items, cardsById, origin) {
   const expandedIds = [];
-  let hasIndirectCards = false;
+  const indirectIds = new Set();
   const drillItem = (d, parentId) =>
     new DataListItem({
       id: `cards:${d.id}`,
@@ -162,10 +267,7 @@ function buildColumnUsageTree(items, cardsById, origin) {
       children = groups.map((g) => {
         const drills = g.drills.map((d) => drillItem(d, g.id));
         if (drills.length > 0) expandedIds.push(`cards:${g.id}`);
-        // A card that doesn't itself reference the column (it's here only
-        // because a drill under it does) gets the muted marker and stays a
-        // non-link, so it reads as a container rather than a direct match.
-        if (!g.usesColumn) hasIndirectCards = true;
+        if (!g.usesColumn) indirectIds.add(`cards:${g.id}`);
         return new DataListItem({
           annotation: g.usesColumn ? null : "This card doesn't use the column directly; one of its drill views does.",
           children: drills.length > 0 ? drills : undefined,
@@ -190,18 +292,19 @@ function buildColumnUsageTree(items, cardsById, origin) {
           })
       );
     }
-    expandedIds.push(t.key);
+    const groupId = `${GROUP_ID_PREFIX}${t.key}`;
+    expandedIds.push(groupId);
     return new DataListItem({
       children,
       count,
       countLabel,
-      id: t.key,
+      id: groupId,
       isVirtualParent: true,
       label: typeGroupLabel(t.key),
       typeId: TYPE_KEY_TO_DOMO_TYPE[t.key]
     });
   }).filter(Boolean);
-  return { expandedIds, hasIndirectCards, items: treeItems };
+  return { expandedIds, hasIndirectCards: indirectIds.size > 0, indirectIds, items: treeItems };
 }
 
 // Drill cards open in the analyzer alongside their parent card, so the URL needs
@@ -227,6 +330,17 @@ function buildObjectUrl(typeKey, item, origin) {
   } catch {
     return null;
   }
+}
+
+// Every selectable leaf under a group: each usage row, plus the drills nested
+// under a card. A card shown only for its drills is skipped itself.
+function collectLeaves(children, indirectIds) {
+  const leaves = [];
+  for (const child of children || []) {
+    if (!indirectIds.has(child.id)) leaves.push(child);
+    if (child.children) leaves.push(...collectLeaves(child.children, indirectIds));
+  }
+  return leaves;
 }
 
 // Plural group label for a usage type, taken from the object type model so the

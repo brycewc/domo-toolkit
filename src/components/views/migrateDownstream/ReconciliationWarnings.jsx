@@ -2,14 +2,17 @@ import { Chip, Disclosure } from '@heroui/react';
 
 import { Alert } from '@/components/Alert';
 import { AlertStatusIcon } from '@/components/AlertStatusIcon';
+import { ExcludeButton } from '@/components/views/ExcludeButton';
 import IconChevronDown from '@icons/chevron-down.svg?react';
 
 export function ReconciliationWarnings({
   appColumnCollisions,
   hasMismatches,
+  isExcludeDisabled,
   isScanning,
   jupyterColumnWarnings,
   mergeableDataflows,
+  onExclude,
   originName,
   scanResult,
   scriptDataflowWarnings,
@@ -38,6 +41,7 @@ export function ReconciliationWarnings({
   if (scanSettled && sqlDataflowWarnings.length > 0) {
     warnings.push({
       body: `${names(sqlDataflowWarnings)} reference this dataset in SQL that can't be remapped automatically. The input is repointed on migrate, but you'll need to update the SQL by hand.`,
+      exclude: excludeAction('dataflows', sqlDataflowWarnings, 'SQL DataFlow'),
       key: 'sql-dataflows',
       title:
         sqlDataflowWarnings.length === 1
@@ -49,6 +53,7 @@ export function ReconciliationWarnings({
   if (scanSettled && scriptDataflowWarnings.length > 0) {
     warnings.push({
       body: `${names(scriptDataflowWarnings)} reference this dataset's columns inside a Python or R script tile, which can't be renamed automatically. The input is repointed on migrate, but you'll need to update the script by hand.`,
+      exclude: excludeAction('dataflows', scriptDataflowWarnings, 'Script DataFlow'),
       key: 'script-dataflows',
       title:
         scriptDataflowWarnings.length === 1
@@ -60,6 +65,7 @@ export function ReconciliationWarnings({
   if (scanSettled && viewFusionWarnings.length > 0) {
     warnings.push({
       body: `${names(viewFusionWarnings)} use this dataset's columns inside calculated columns. Those column references are remapped automatically, but double-check the calculations after migrating.`,
+      exclude: excludeAction('datasets', viewFusionWarnings, 'Fused View'),
       key: 'fused-views',
       title:
         viewFusionWarnings.length === 1
@@ -71,6 +77,7 @@ export function ReconciliationWarnings({
   if (jupyterColumnWarnings.length > 0) {
     warnings.push({
       body: `${names(jupyterColumnWarnings)} read this dataset's columns in notebook code, which can't be rewritten automatically. The input is repointed on migrate, but you'll need to update the notebook by hand.`,
+      exclude: excludeAction('jupyterWorkspaces', jupyterColumnWarnings, 'Jupyter Workspace'),
       key: 'jupyter-workspaces',
       title:
         jupyterColumnWarnings.length === 1
@@ -93,6 +100,7 @@ export function ReconciliationWarnings({
   if (unrepointableDataflows.length > 0) {
     warnings.push({
       body: `${names(unrepointableDataflows)} already read ${targetLabel} and run on SQL, where merging the two inputs would mean rewriting their SQL. They'll be skipped, so repoint them in Domo.`,
+      exclude: excludeAction('dataflows', unrepointableDataflows, 'DataFlow'),
       key: 'unrepointable-dataflows',
       title:
         unrepointableDataflows.length === 1
@@ -104,6 +112,7 @@ export function ReconciliationWarnings({
   if (unrepointableDatasets.length > 0) {
     warnings.push({
       body: `${names(unrepointableDatasets)} already read ${targetLabel}, so repointing would leave them reading it twice. They'll be skipped, so update them in Domo.`,
+      exclude: excludeAction('datasets', unrepointableDatasets, 'View'),
       key: 'unrepointable-datasets',
       title:
         unrepointableDatasets.length === 1
@@ -116,6 +125,7 @@ export function ReconciliationWarnings({
     const columns = appColumnCollisions.flatMap((a) => a.collisions.map((c) => c.columnName)).join(', ');
     warnings.push({
       body: `${names(appColumnCollisions)} ${appColumnCollisions.length === 1 ? 'maps' : 'map'} two or more fields to the same target column (${columns}). The app reads each column only once, so only one of those fields keeps its data and the rest show up blank. Map them to distinct columns to avoid losing data.`,
+      exclude: excludeAction('apps', appColumnCollisions, 'Pro-Code App'),
       key: 'app-collisions',
       title:
         appColumnCollisions.length === 1
@@ -157,6 +167,14 @@ export function ReconciliationWarnings({
                     {w.title}
                   </Alert.Title>
                   <Alert.Description>{w.body}</Alert.Description>
+                  {w.exclude && (
+                    <ExcludeButton
+                      ids={w.exclude.ids}
+                      isDisabled={isExcludeDisabled}
+                      label={w.exclude.label}
+                      onExclude={onExclude}
+                    />
+                  )}
                 </Alert.Content>
               </Alert>
             ))}
@@ -165,4 +183,11 @@ export function ReconciliationWarnings({
       </Disclosure.Content>
     </Disclosure>
   );
+}
+
+function excludeAction(typeKey, items, noun) {
+  return {
+    ids: items.map((item) => `${typeKey}:${item.id}`),
+    label: items.length === 1 ? `Exclude This ${noun}` : `Exclude These ${noun}s`
+  };
 }

@@ -10,6 +10,10 @@
 - Report Builder deliveries no longer support Delete.
 - Deleting the only page in an App Studio app or worksheet now offers only the app delete options, with a note that the page can't be deleted on its own.
 - Sandbox Repositories now support Delete, listing their content and the instances they are shared with.
+- Migrate Content and Remap Columns can now exclude objects from inside a column's references dialog.
+- Migrate Content's cross-input collision warning and its dataflows dialog can now exclude those dataflows.
+- Warnings that list objects in Migrate Content and Remap Columns now have a button to exclude them.
+- Remap Columns now warns when a column being remapped also exists on another input of a downstream dataflow.
 
 ## UI Improvements
 

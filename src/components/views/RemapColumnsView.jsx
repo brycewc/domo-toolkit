@@ -21,8 +21,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Alert } from '@/components/Alert';
 import { ObjectTypeIcon } from '@/components/ObjectTypeIcon';
-import { ColumnUsagesModal } from '@/components/views/ColumnUsagesModal';
+import { ColumnUsagesButton, ColumnUsagesModal } from '@/components/views/ColumnUsagesModal';
+import { DataflowCollisionAlert, DataflowCollisionModal } from '@/components/views/DataflowCollisionAlert';
 import { DataList } from '@/components/views/DataList';
+import { ExcludeButton } from '@/components/views/ExcludeButton';
 import { ViewHeader } from '@/components/views/ViewHeader';
 import { useParallelFetches } from '@/hooks/useParallelFetches';
 import { useStatusBar } from '@/hooks/useStatusBar';
@@ -88,7 +90,11 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
   const [columnChoices, setColumnChoices] = useState({});
   const [seededChoices, setSeededChoices] = useState(false);
 
-  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  // Stored as exclusions, not selections, so an item unchecked before its column
+  // is mapped stays unchecked once a mapping makes it affected.
+  const [excludedIds, setExcludedIds] = useState(() => new Set());
+  const [usagesTarget, setUsagesTarget] = useState({ isOpen: false, key: null });
+  const [collisionTarget, setCollisionTarget] = useState({ isOpen: false, name: null });
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [transferStatus, setTransferStatus] = useState({});
   const [isTransferring, setIsTransferring] = useState(false);
@@ -347,8 +353,10 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
       });
     }
     for (const name of orphanCandidates) {
-      const usages = scanResult?.byColumn?.get(name) || [];
+      const allUsages = scanResult?.byColumn?.get(name) || [];
+      const usages = allUsages.filter((u) => !excludedIds.has(leafSelectionId(u.type, u.id)));
       out.push({
+        allUsages,
         candidates: schemaColumns,
         key: `downstream:${name}`,
         kind: 'downstream',
@@ -363,7 +371,14 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
     }
     out.sort((a, b) => a.name.localeCompare(b.name));
     return out;
-  }, [brokenViewColumns, cardsById, orphanCandidates, schemaColumnIndex, schemaColumns, scanResult]);
+  }, [brokenViewColumns, cardsById, excludedIds, orphanCandidates, schemaColumnIndex, schemaColumns, scanResult]);
+
+  // A downstream column whose every user is excluded has nothing left to rewrite.
+  // View-input rows always stay, since they repair the view itself.
+  const visibleColumns = useMemo(
+    () => brokenColumns.filter((row) => row.kind !== 'downstream' || row.allUsages.length === 0 || row.usages.length > 0),
+    [brokenColumns]
+  );
 
   // The broken columns grouped by the dataset they belong to, so the source name
   // is stated once as a section header instead of on every row. A view-input
@@ -371,7 +386,7 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
   // object's own (removed) columns, so it groups under the open object.
   const sections = useMemo(() => {
     const byKey = new Map();
-    for (const row of brokenColumns) {
+    for (const row of visibleColumns) {
       const key = row.kind === 'view' ? row.sourceId : datasetId;
       const name = row.kind === 'view' ? row.sourceName : datasetName;
       if (!byKey.has(key)) byKey.set(key, { id: key, name, rows: [] });
@@ -380,7 +395,7 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
     // Rows stay alphabetical within each section (brokenColumns is pre-sorted);
     // order the sections by name for a stable grouping.
     return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name));
-  }, [brokenColumns, datasetId, datasetName]);
+  }, [datasetId, datasetName, visibleColumns]);
 
   // The downstream scan has produced its verdict: either there was nothing to
   // scan, it finished, or it errored. Used to hold off seeding drop-vs-remap
@@ -508,20 +523,16 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
     return ids;
   }, [affectedByType]);
 
-  // Reset the selection to "all affected" only when the affected set actually
-  // changes (the mapping changed). Editing a half-finished row that doesn't yet
-  // form a mapping leaves the set untouched, so the user's deselections persist.
-  const affectedKeyRef = useRef('');
-  useEffect(() => {
-    const key = [...affectedLeafIds].sort().join('|');
-    if (key === affectedKeyRef.current) return;
-    affectedKeyRef.current = key;
-    const next = new Set(affectedLeafIds);
+  const selectedIds = useMemo(() => {
+    const ids = new Set();
     for (const t of REMAP_TYPES) {
-      if (affectedByType[t.key].length > 0) next.add(t.key);
+      const leaves = affectedByType[t.key].map((item) => leafSelectionId(t.key, item.id));
+      const kept = leaves.filter((id) => !excludedIds.has(id));
+      for (const id of kept) ids.add(id);
+      if (leaves.length > 0 && kept.length === leaves.length) ids.add(t.key);
     }
-    setSelectedIds(next);
-  }, [affectedByType, affectedLeafIds]);
+    return ids;
+  }, [affectedByType, excludedIds]);
 
   const selectedItemsByType = useMemo(() => {
     const acc = { apps: [], beastModes: [], cards: [], dataflows: [], datasets: [] };
@@ -624,10 +635,31 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
       }
       for (const typeKey of touched) reconcileLeafParent(typeKey);
 
-      setSelectedIds(next);
+      setExcludedIds((prevExcluded) => {
+        const nextExcluded = new Set(prevExcluded);
+        for (const t of REMAP_TYPES) {
+          for (const item of affectedByType[t.key]) {
+            const leafId = leafSelectionId(t.key, item.id);
+            if (next.has(leafId)) nextExcluded.delete(leafId);
+            else nextExcluded.add(leafId);
+          }
+        }
+        return nextExcluded;
+      });
     },
     [affectedByType, selectedIds]
   );
+
+  const applySelectionDelta = useCallback(({ add = [], remove = [] }) => {
+    setExcludedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of add) next.delete(id);
+      for (const id of remove) next.add(id);
+      return next;
+    });
+  }, []);
+  const excludeItems = useCallback((ids) => applySelectionDelta({ remove: ids }), [applySelectionDelta]);
+  const isIncluded = useCallback((id) => !excludedIds.has(id), [excludedIds]);
 
   const setChoice = useCallback((key, choice) => {
     setColumnChoices((prev) => ({ ...prev, [key]: choice == null ? UNMAPPED : choice }));
@@ -677,8 +709,22 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
     else runAutoMapWithFeedback();
   }, [choicesDirty, runAutoMapWithFeedback]);
 
-  const sqlDataflowWarnings = scanResult?.dataflowSqlWarnings || [];
-  const viewFusionWarnings = scanResult?.viewFusionWarnings || [];
+  const sqlDataflowWarnings = useMemo(
+    () => (scanResult?.dataflowSqlWarnings || []).filter((w) => !excludedIds.has(leafSelectionId('dataflows', w.id))),
+    [excludedIds, scanResult]
+  );
+  const viewFusionWarnings = useMemo(
+    () => (scanResult?.viewFusionWarnings || []).filter((w) => !excludedIds.has(leafSelectionId('datasets', w.id))),
+    [excludedIds, scanResult]
+  );
+  const includedDataflowCollisions = useMemo(() => {
+    const out = new Map();
+    for (const [name, collisions] of scanResult?.dataflowCollisions || []) {
+      const included = collisions.filter((c) => !excludedIds.has(leafSelectionId('dataflows', c.dataflowId)));
+      if (included.length > 0) out.set(name, included);
+    }
+    return out;
+  }, [excludedIds, scanResult]);
 
   const handleRemap = useCallback(async () => {
     setConfirmOpen(false);
@@ -847,7 +893,8 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
   // Whether any row offers Drop at all, so the helper copy only mentions dropping
   // when it's actually on the table (an unused view column, or a column used only
   // by content the drop leaves intact).
-  const canDropAny = brokenColumns.some((row) => row.offerDrop);
+  const canDropAny = visibleColumns.some((row) => row.offerDrop);
+  const usagesRow = brokenColumns.find((row) => row.key === usagesTarget.key) || null;
   // What the downstream rewrite does to the selected content, phrased to match
   // the choices actually made: renames, drops, or both.
   const downstreamEffect =
@@ -1016,7 +1063,7 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
                 </Alert>
               )}
 
-              {brokenColumns.length > 0 && (
+              {visibleColumns.length > 0 && (
                 <>
                   <div className='flex items-center justify-between gap-2'>
                     <Label className='text-sm font-medium'>Column Mapping</Label>
@@ -1044,8 +1091,8 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
                     </Tooltip>
                   </div>
                   <p className='text-xs text-muted'>
-                    <strong>{brokenColumns.length}</strong> column{brokenColumns.length === 1 ? '' : 's'}{' '}
-                    {brokenColumns.length === 1 ? 'is' : 'are'} referenced but no longer available. Point each at a valid
+                    <strong>{visibleColumns.length}</strong> column{visibleColumns.length === 1 ? '' : 's'}{' '}
+                    {visibleColumns.length === 1 ? 'is' : 'are'} referenced but no longer available. Point each at a valid
                     column{canDropAny ? ', or drop the ones you no longer need' : ''}.
                   </p>
                   {sections.map((section) => {
@@ -1072,13 +1119,16 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
                         <div className='flex flex-col divide-y divide-border'>
                           {section.rows.map((row) => (
                             <BrokenColumnRow
-                              cardsById={cardsById}
+                              collisions={row.kind === 'downstream' ? includedDataflowCollisions.get(row.name) : null}
+                              isSelectionDisabled={isTransferring}
                               key={row.key}
                               origin={origin}
                               row={row}
-                              totalAvailable={totalAvailable}
                               value={columnChoices[row.key] ?? UNMAPPED}
                               onChange={setChoice}
+                              onExclude={excludeItems}
+                              onOpenCollisions={() => setCollisionTarget({ isOpen: true, name: row.name })}
+                              onOpenUsages={() => setUsagesTarget({ isOpen: true, key: row.key })}
                             />
                           ))}
                         </div>
@@ -1102,6 +1152,20 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
                         `${viewFusionWarnings.length} fusion view${viewFusionWarnings.length === 1 ? '' : 's'} use the column in a computed expression. `}
                       Review these by hand after applying.
                     </Alert.Description>
+                    <div className='flex flex-wrap gap-2'>
+                      <ExcludeButton
+                        ids={sqlDataflowWarnings.map((w) => leafSelectionId('dataflows', w.id))}
+                        isDisabled={isTransferring}
+                        label={sqlDataflowWarnings.length === 1 ? 'Exclude This SQL DataFlow' : 'Exclude These SQL DataFlows'}
+                        onExclude={excludeItems}
+                      />
+                      <ExcludeButton
+                        ids={viewFusionWarnings.map((w) => leafSelectionId('datasets', w.id))}
+                        isDisabled={isTransferring}
+                        label={viewFusionWarnings.length === 1 ? 'Exclude This Fusion View' : 'Exclude These Fusion Views'}
+                        onExclude={excludeItems}
+                      />
+                    </div>
                   </Alert.Content>
                 </Alert>
               )}
@@ -1121,6 +1185,12 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
                       {appColumnCollisions.flatMap((a) => a.collisions.map((c) => c.columnName)).join(', ')}). The app reads
                       each column only once, so only one of those fields keeps its data and the rest show up blank.
                     </Alert.Description>
+                    <ExcludeButton
+                      ids={appColumnCollisions.map((a) => leafSelectionId('apps', a.id))}
+                      isDisabled={isTransferring}
+                      label={appColumnCollisions.length === 1 ? 'Exclude This Pro-Code App' : 'Exclude These Pro-Code Apps'}
+                      onExclude={excludeItems}
+                    />
                   </Alert.Content>
                 </Alert>
               )}
@@ -1154,6 +1224,29 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
         </Card>
         {confirmDialog}
         {autoMapConfirmDialog}
+        <ColumnUsagesModal
+          cardsById={cardsById}
+          columnName={usagesRow?.name}
+          isOpen={usagesTarget.isOpen}
+          isSelected={isIncluded}
+          isSelectionDisabled={isTransferring}
+          items={usagesRow?.allUsages || usagesRow?.usages}
+          origin={origin}
+          total={totalAvailable}
+          totalLabel='downstream item'
+          onOpenChange={(open) => setUsagesTarget((prev) => ({ ...prev, isOpen: open }))}
+          onToggleItems={usagesRow?.kind === 'downstream' ? applySelectionDelta : undefined}
+        />
+        <DataflowCollisionModal
+          collisions={scanResult?.dataflowCollisions?.get(collisionTarget.name) || []}
+          columnName={collisionTarget.name}
+          isOpen={collisionTarget.isOpen}
+          isSelected={isIncluded}
+          isSelectionDisabled={isTransferring}
+          origin={origin}
+          onOpenChange={(open) => setCollisionTarget((prev) => ({ ...prev, isOpen: open }))}
+          onToggleItems={applySelectionDelta}
+        />
       </>
     );
   }
@@ -1219,7 +1312,17 @@ export function RemapColumnsView({ currentContext = null, instance = null, onBac
 // view-input breaks) and downstream-usage line, and a searchable select on the
 // right whose options are Leave unmapped, Drop column (only when droppable), then
 // the valid target columns. Mirrors Migrate Content's ColumnMapRow.
-function BrokenColumnRow({ cardsById, onChange, origin, row, totalAvailable, value }) {
+function BrokenColumnRow({
+  collisions,
+  isSelectionDisabled,
+  onChange,
+  onExclude,
+  onOpenCollisions,
+  onOpenUsages,
+  origin,
+  row,
+  value
+}) {
   // Case-insensitive "contains" match for the select's local filter, so the user
   // can type to narrow a long target-column list (sources can have hundreds).
   const { contains } = useFilter({ sensitivity: 'base' });
@@ -1286,6 +1389,14 @@ function BrokenColumnRow({ cardsById, onChange, origin, row, totalAvailable, val
 
   return (
     <div className='flex flex-col gap-1 py-1.5'>
+      <DataflowCollisionAlert
+        collisions={collisions}
+        columnName={row.name}
+        isExcludeDisabled={isSelectionDisabled}
+        origin={origin}
+        onExclude={onExclude}
+        onOpenDetails={onOpenCollisions}
+      />
       <div className='flex items-center gap-2'>
         <div className='flex min-w-0 flex-1 flex-col'>
           <span className='truncate font-mono text-xs' title={row.name}>
@@ -1297,14 +1408,7 @@ function BrokenColumnRow({ cardsById, onChange, origin, row, totalAvailable, val
                 <span>
                   {row.usageCount} use{row.usageCount === 1 ? '' : 's'}
                 </span>
-                <ColumnUsagesModal
-                  cardsById={cardsById}
-                  columnName={row.name}
-                  items={row.usages}
-                  origin={origin}
-                  total={totalAvailable}
-                  totalLabel='downstream item'
-                />
+                <ColumnUsagesButton columnName={row.name} onPress={onOpenUsages} />
               </>
             ) : (
               <span>not used anywhere</span>
