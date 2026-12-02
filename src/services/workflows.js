@@ -45,11 +45,12 @@ export async function cancelWorkflowExecution({ executionId, tabId = null }) {
 export async function deleteWorkflow({ modelId, tabId = null }) {
   const result = await executeInPage(
     async (modelId) => {
-      const versionsRes = await fetch(`/api/workflow/v2/models/${modelId}/versions`);
-      if (!versionsRes.ok) {
-        return { error: `Failed to list workflow versions: HTTP ${versionsRes.status}`, ok: false };
+      const modelRes = await fetch(`/api/workflow/v1/models/${modelId}`);
+      if (!modelRes.ok) {
+        return { error: `Failed to list workflow versions: HTTP ${modelRes.status}`, ok: false };
       }
-      const versions = await versionsRes.json();
+      const model = await modelRes.json();
+      const versions = Array.isArray(model?.versions) ? model.versions : [];
       const activeVersions = versions.filter((v) => v.active);
       for (const ver of activeVersions) {
         const deactivateRes = await fetch(`/api/workflow/v1/models/${modelId}/versions/${ver.version}/deployment`, {
