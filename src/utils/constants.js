@@ -168,6 +168,13 @@ export const SECTION_TITLES = {
 // time; the cap keeps a wide list from firing every request at once.
 export const DEPENDENCY_FETCH_CONCURRENCY = 6;
 
+// Hold-to-confirm durations (ms). Longer holds guard costlier mistakes: FULL for
+// destructive or irreversible actions, BULK for reversible bulk card actions,
+// SHORT for low-impact confirmations.
+export const HOLD_DURATION_BULK = 3000;
+export const HOLD_DURATION_FULL = 5000;
+export const HOLD_DURATION_SHORT = 2500;
+
 // Lists here run to thousands of rows, and a tab per row locks up the browser.
 export const MAX_OPEN_ALL_TABS = 50;
 

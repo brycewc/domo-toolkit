@@ -27,6 +27,7 @@ import { deletePageAndAllCards } from '@/services/pages';
 import { voidTaskCenterTask } from '@/services/taskCenter';
 import { cancelWorkflowExecution } from '@/services/workflows';
 import { getWorkspacesForCards, groupCardsByWorkspace } from '@/services/workspaces';
+import { HOLD_DURATION_FULL, HOLD_DURATION_SHORT } from '@/utils/constants';
 import { redirectTabIfViewingObject, reloadTabIfViewingObject } from '@/utils/currentObject';
 import { formatTimestamp } from '@/utils/general';
 import { parseMarkdownBold } from '@/utils/markdown';
@@ -92,9 +93,7 @@ import { DataList } from './DataList';
  * button), and `loadingMessage`.
  */
 
-const FULL_HOLD_DURATION = 5000;
 const MAX_IMPACTED_OUTPUTS_SHOWN = 5;
-const SHORT_HOLD_DURATION = 2500;
 
 const alwaysUncheckedForDatasets = [
   'Workflows',
@@ -1727,7 +1726,7 @@ function dataflowOutputsHoldDuration({ deps }) {
   const outputs = findDataflowOutputs(deps);
   const outputIds = new Set(outputs.map((o) => String(o.id)));
   if (hasGroupItems(deps, 'jupyterWorkspaces', (w) => w.datasetIds?.some((id) => outputIds.has(String(id))))) {
-    return FULL_HOLD_DURATION;
+    return HOLD_DURATION_FULL;
   }
   return holdDurationForImpacts(outputs.map((o) => o.downstreamImpact));
 }
@@ -1745,7 +1744,7 @@ function datasetCaveat({ checkResults }) {
 // `subjectImpact` is absent only when the dependency check never read one (it
 // failed or isn't loaded), which is no reason to demand a hold on its own.
 function datasetHoldDuration({ deps }) {
-  if (hasGroupItems(deps, 'jupyterWorkspaces')) return FULL_HOLD_DURATION;
+  if (hasGroupItems(deps, 'jupyterWorkspaces')) return HOLD_DURATION_FULL;
   return deps?.subjectImpact === undefined ? 0 : holdDurationForImpacts([deps.subjectImpact]);
 }
 
@@ -1822,9 +1821,9 @@ function hasGroupItems(deps, key, predicate = () => true) {
 
 function holdDurationForImpacts(impacts) {
   if (impacts.some((impact) => impact === null || impact.dataflows > 0 || impact.datasets > 0)) {
-    return FULL_HOLD_DURATION;
+    return HOLD_DURATION_FULL;
   }
-  return impacts.some((impact) => impact.total > 0) ? SHORT_HOLD_DURATION : 0;
+  return impacts.some((impact) => impact.total > 0) ? HOLD_DURATION_SHORT : 0;
 }
 
 function impactAlert({ children, hasImpact, title }) {

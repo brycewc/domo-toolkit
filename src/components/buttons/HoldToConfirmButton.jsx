@@ -2,8 +2,7 @@ import { Button } from '@heroui/react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 
 import { useLongPress } from '@/hooks/useLongPress';
-
-const DEFAULT_HOLD_DURATION = 5000;
+import { HOLD_DURATION_FULL } from '@/utils/constants';
 
 /**
  * A danger-soft button that fires only after being held for `duration`, filling
@@ -18,7 +17,7 @@ const DEFAULT_HOLD_DURATION = 5000;
  */
 export function HoldToConfirmButton({
   children,
-  duration = DEFAULT_HOLD_DURATION,
+  duration = HOLD_DURATION_FULL,
   isDisabled = false,
   isPending = false,
   onConfirm,

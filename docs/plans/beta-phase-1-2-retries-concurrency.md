@@ -90,7 +90,7 @@ Write classification (from the inventory):
 
 ### 2. `src/utils/promisePool.js`
 
-Move `promisePool` out of `ActivityLogTable.jsx:1686` and widen it:
+**The file already exists.** #9 commit B built `src/utils/promisePool.js` to the signature below, so this step no longer creates it; it only moves `ActivityLogTable.jsx`'s local `promisePool` onto the shared one and replaces the loops. The implementation widens the old activity-log pool:
 
 ```javascript
 promisePool(tasks, { concurrency = 6, onSettled }) // -> PromiseSettledResult[] in input order
@@ -229,7 +229,10 @@ the `Fetch` domain to fulfill matching requests with a 429 and `Retry-After: 2`:
 ## Order
 
 1. Steps 1 to 3: envelope field, pool, retry. No behavior change yet beyond
-   structure.
+   structure. `src/utils/promisePool.js` (step 2) and the envelope `retryAfter`
+   field (step 1) have already landed ahead of this phase, from #9 and a
+   shared-fixes commit respectively; step 2 here is only the call-site move and
+   loop replacements.
 2. Step 4, reads.
 3. Step 6, bulk fallback, starting with Transfer Ownership and Duplicate User (shipped Beta
    features with the clearest user-visible failure).
