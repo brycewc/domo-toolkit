@@ -1,4 +1,6 @@
+import { batchWithFallback, summarizeOutcomes } from '@/utils/batchWithFallback';
 import { executeInPage } from '@/utils/executeInPage';
+import { RETRY_SAFE } from '@/utils/retry';
 
 import { getUserGroups, getUserName } from './users';
 
@@ -615,9 +617,9 @@ export async function transferDataflows(dataflowIds, fromUserId, toUserId, tabId
   // Resolve the source user's name for the tag, but never let that lookup block
   // the transfer: on failure we proceed untagged rather than aborting ownership.
   const fromUserName = await getUserName(fromUserId, tabId).catch(() => null);
-  const result = await executeInPage(
-    async (dataflowIds, toUserId, fromUserName) => {
-      try {
+  const send = (chunk) =>
+    executeInPage(
+      async (dataflowIds, toUserId, fromUserName) => {
         const response = await fetch('/api/dataprocessing/v1/dataflows/bulk/patch', {
           body: JSON.stringify({
             dataFlowIds: dataflowIds,
@@ -626,51 +628,52 @@ export async function transferDataflows(dataflowIds, fromUserId, toUserId, tabId
           headers: { 'Content-Type': 'application/json' },
           method: 'PUT'
         });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        if (!response.ok) {
+          const error = new Error(`HTTP ${response.status}`);
+          error.status = response.status;
+          error.retryAfter = response.headers.get('Retry-After');
+          throw error;
+        }
 
-        // Tag each transferred dataflow with its previous owner so the new owner
-        // can see where it came from. Best-effort: ownership has already moved,
-        // so a failed tag call must not flip the result to failed. Batch the tag
-        // calls in chunks of 50 to keep each request bounded.
+        // Tag each transferred dataflow with its previous owner, 50 at a time.
+        // Best-effort: ownership has already moved, so a failed tag must not fail it.
         if (fromUserName) {
           for (let i = 0; i < dataflowIds.length; i += 50) {
-            const chunk = dataflowIds.slice(i, i + 50);
             try {
-              const tagResponse = await fetch('/api/dataprocessing/v1/dataflows/bulk/tag', {
+              await fetch('/api/dataprocessing/v1/dataflows/bulk/tag', {
                 body: JSON.stringify({
-                  dataFlowIds: chunk,
+                  dataFlowIds: dataflowIds.slice(i, i + 50),
                   tagNames: [`From ${fromUserName}`]
                 }),
                 headers: { 'Content-Type': 'application/json' },
                 method: 'PUT'
               });
-              if (!tagResponse.ok) throw new Error(`HTTP ${tagResponse.status}`);
             } catch {
               // Best-effort tagging; the ownership transfer already succeeded.
             }
           }
         }
+      },
+      [chunk, toUserId, fromUserName],
+      tabId
+    );
 
-        return { errors: [], failed: 0, succeeded: dataflowIds.length };
-      } catch (error) {
-        return {
-          errors: dataflowIds.map((id) => ({ error: error.message, id })),
-          failed: dataflowIds.length,
-          succeeded: 0
-        };
-      }
-    },
-    [dataflowIds, toUserId, fromUserName],
-    tabId
-  );
+  const outcomes = await batchWithFallback(dataflowIds, {
+    chunkSize: 100,
+    profile: RETRY_SAFE,
+    sendBatch: send,
+    sendOne: (id) => send([id])
+  });
+  const result = summarizeOutcomes(outcomes);
 
   // Once ownership has moved, make sure the new owner can actually use each
   // dataflow by granting access to any input dataset they can't already reach.
   // Best-effort: a sharing failure must never flip a successful transfer to
   // failed, and we skip it entirely when the reassign itself failed.
-  if (result.succeeded > 0) {
+  const transferredIds = outcomes.filter((outcome) => outcome.ok).map((outcome) => outcome.item);
+  if (transferredIds.length > 0) {
     try {
-      await shareDataflowInputsWithOwner(dataflowIds, toUserId, tabId);
+      await shareDataflowInputsWithOwner(transferredIds, toUserId, tabId);
     } catch {
       // Best-effort; the ownership transfer already succeeded.
     }

@@ -134,6 +134,14 @@ const result = await executeInPage(
 - **A literal NUL byte anywhere in an injected function's source** makes `chrome.scripting.executeScript` fail before the function runs, so no envelope comes back and `executeInPage` throws "No result from script execution". Write NUL as the `\u0000` escape (see `migrateDownstreamContent.js`).
 - The dev-mode path (no `chrome.scripting`, on the `/dev-*` routes) calls `func` directly, so throws always propagated there. That is why this bug never showed on the dev routes.
 
+## Retries, Pools, and Bulk Fallback
+
+Page-side code cannot import, so these utilities only work extension-side, wrapping whole `executeInPage` calls:
+
+- **`withRetry(fn, { profile })`** (`utils/retry.js`): nothing retries by default, so every call names a profile. `RETRY_SAFE` retries 429, 502, 503, 504 and network errors, for GETs and idempotent writes (full-replace PUTs, owner and share calls). `RETRY_REJECTED` retries only 429, for writes that create something or are not repeatable (dataflow PUTs, Beast Mode creates, alert moves). A retry repeats the **whole** injected function, so the profile has to suit every request inside it. A 429 pushes out a shared backoff gate that every `withRetry` call waits on. Result-returning injected functions pass `getFailure: getResultFailure` and carry `status`, `retryAfter`, and (on a caught network error) `name` in their failure result.
+- **`promisePool(tasks, { concurrency })`** (`utils/promisePool.js`): use it instead of a hand-rolled worker loop. Results come back settled, in input order.
+- **`batchWithFallback(items, { chunkSize, sendBatch, sendOne })`** (`utils/batchWithFallback.js`): bulk writes chunk extension-side, so a chunk Domo refuses with a definite 4xx is resent one item at a time and the bad item is reported alone. `summarizeOutcomes` folds the outcomes into the `{ errors, failed, succeeded }` shape the transfer logs read. `requestInPage` (`utils/requestInPage.js`) sends one JSON request per injection for these sends; `swapOwnersInChunks` (`utils/ownerSwap.js`) covers the add-owner-then-remove-owner pair.
+
 ## Services Pattern
 
 Services in `src/services/` follow this pattern:

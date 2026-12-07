@@ -7,7 +7,9 @@
  * the UI via an optional `onStepProgress` callback.
  */
 
+import { batchWithFallback } from '@/utils/batchWithFallback';
 import { SHARE_BATCH_SIZE } from '@/utils/constants';
+import { RETRY_SAFE } from '@/utils/retry';
 
 import { addUsersToGroups } from './groups';
 import { shareContent } from './share';
@@ -87,6 +89,7 @@ export async function addAccessToExistingUser({
     copied: grants.copied,
     created: false,
     errors: grants.errors,
+    groupResults: grants.groupResults,
     newUser: {
       displayName: targetUser.displayName ?? '',
       id: targetUser.id
@@ -259,6 +262,7 @@ export async function duplicateUser({
     copied: { ...grants.copied, fields: copied.fields, locale: copied.locale },
     created: true,
     errors,
+    groupResults: grants.groupResults,
     newUser: {
       displayName: newDisplayName,
       email: newEmail,
@@ -342,6 +346,7 @@ async function applyUserGrants({
 }) {
   const errors = [];
   const cardResults = { attempted: cards, errors: [] };
+  const groupResults = { attempted: groups, errors: [] };
   const pageResults = { attempted: pages, errors: [] };
   const appResults = { attempted: customApps, errors: [] };
   const copied = {
@@ -362,13 +367,23 @@ async function applyUserGrants({
   report('addGroups', 'running');
   try {
     if (groups.length > 0) {
-      const accessPayload = groups.map((g) => ({
-        addMembers: [{ id: String(userId), type: 'USER' }],
-        groupId: g.groupId
-      }));
-      const ok = await addUsersToGroups(accessPayload, tabId);
-      if (!ok) throw new Error('Group access update returned a non-OK status');
-      copied.groups = groups;
+      const toPayload = (chunk) =>
+        chunk.map((g) => ({ addMembers: [{ id: String(userId), type: 'USER' }], groupId: g.groupId }));
+      const outcomes = await batchWithFallback(groups, {
+        chunkSize: groups.length,
+        profile: RETRY_SAFE,
+        sendBatch: (chunk) => addUsersToGroups(toPayload(chunk), tabId),
+        sendOne: (group) => addUsersToGroups(toPayload([group]), tabId)
+      });
+      copied.groups = outcomes.filter((outcome) => outcome.ok).map((outcome) => outcome.item);
+      for (const outcome of outcomes) {
+        if (!outcome.ok) groupResults.errors.push({ error: outcome.error?.message, id: outcome.item.groupId });
+      }
+      if (groupResults.errors.length > 0) {
+        throw new Error(
+          `${groupResults.errors.length} of ${groups.length} groups could not be added: ${groupResults.errors[0].error}`
+        );
+      }
     }
     report('addGroups', 'done', { count: copied.groups.length });
   } catch (err) {
@@ -421,27 +436,26 @@ async function applyUserGrants({
   copied.customApps = 0;
   report('shareApps', 'done', { count: 0, skipped: customApps.length });
 
-  return { appResults, cardResults, copied, errors, pageResults };
+  return { appResults, cardResults, copied, errors, groupResults, pageResults };
 }
 
 async function shareBatched({ attemptedRecords, items, newUserId, resourceType, tabId }) {
-  for (let i = 0; i < items.length; i += SHARE_BATCH_SIZE) {
-    const batch = items.slice(i, i + SHARE_BATCH_SIZE);
-    const ok = await shareContent(
+  const share = (batch) =>
+    shareContent(
       {
         recipients: [{ id: String(newUserId), type: 'user' }],
         resources: batch.map((item) => ({ id: String(item.id), type: resourceType }))
       },
       tabId
     );
-    if (!ok) {
-      for (const item of batch) {
-        attemptedRecords.errors.push({
-          error: `Share batch starting at index ${i} failed`,
-          id: item.id
-        });
-      }
-    }
+  const outcomes = await batchWithFallback(items, {
+    chunkSize: SHARE_BATCH_SIZE,
+    profile: RETRY_SAFE,
+    sendBatch: share,
+    sendOne: (item) => share([item])
+  });
+  for (const outcome of outcomes) {
+    if (!outcome.ok) attemptedRecords.errors.push({ error: outcome.error?.message, id: outcome.item.id });
   }
 }
 

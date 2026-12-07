@@ -24,6 +24,7 @@
  */
 
 import { executeInPage } from '@/utils/executeInPage';
+import { getResultFailure, RETRY_REJECTED, withRetry } from '@/utils/retry';
 
 /**
  * Detect aliases in a pro-code app's dataset bindings that would collapse onto the
@@ -120,108 +121,124 @@ export async function getDownstreamApps(datasetId, tabId = null, rawCards = null
 export async function swapAppColumns({ app, columnMap, originId, tabId = null, targetId }) {
   const instanceId = app?.instanceId;
   if (!instanceId) return { error: 'App card has no instance id', success: false };
-  return executeInPage(
-    async (instanceId, originId, targetId, columnMap) => {
-      const signature = (entry) =>
-        JSON.stringify([
-          String(entry?.dataSetId),
-          (Array.isArray(entry?.fields) ? entry.fields : []).map((f) => f?.columnName ?? null)
-        ]);
-      try {
-        const instRes = await fetch(`/api/apps/v1/instances/${instanceId}`, { credentials: 'include' });
-        if (!instRes.ok) return { error: `GET app instance HTTP ${instRes.status}`, success: false };
-        const instance = await instRes.json();
-        const designId = instance?.designId || null;
-
-        let mapping = Array.isArray(instance?.datasetsMapping) ? instance.datasetsMapping : [];
-        if (mapping.length === 0) {
-          mapping = (await readDesignMapping(designId, instance?.designVersion)) || [];
-        }
-        const entries = mapping.filter((m) => m && String(m.dataSetId) === String(originId));
-        if (entries.length === 0) {
-          // The dataset lists this card as downstream, but nothing the app binds
-          // reads it. Reporting success here is what made a stale listing look
-          // like a completed repoint.
-          return {
-            error: 'App does not read this DataSet',
-            skipped: true,
-            skipReason: 'does not read this DataSet',
-            success: false
-          };
-        }
-
-        const map = columnMap || {};
-        for (const entry of entries) {
-          for (const field of Array.isArray(entry.fields) ? entry.fields : []) {
-            // The app code references the stable alias; a Beast-Mode-mapped field
-            // has no columnName bridge to repair, so leave it alone.
-            if (!field || field.beastModeName != null) continue;
-            const from = field.columnName;
-            if (typeof from === 'string' && map[from] != null && map[from] !== from) {
-              field.columnName = map[from];
+  return withRetry(
+    () =>
+      executeInPage(
+        async (instanceId, originId, targetId, columnMap) => {
+          const signature = (entry) =>
+            JSON.stringify([
+              String(entry?.dataSetId),
+              (Array.isArray(entry?.fields) ? entry.fields : []).map((f) => f?.columnName ?? null)
+            ]);
+          try {
+            const instRes = await fetch(`/api/apps/v1/instances/${instanceId}`, { credentials: 'include' });
+            if (!instRes.ok) {
+              return {
+                error: `GET app instance HTTP ${instRes.status}`,
+                retryAfter: instRes.headers.get('Retry-After'),
+                status: instRes.status,
+                success: false
+              };
             }
+            const instance = await instRes.json();
+            const designId = instance?.designId || null;
+
+            let mapping = Array.isArray(instance?.datasetsMapping) ? instance.datasetsMapping : [];
+            if (mapping.length === 0) {
+              mapping = (await readDesignMapping(designId, instance?.designVersion)) || [];
+            }
+            const entries = mapping.filter((m) => m && String(m.dataSetId) === String(originId));
+            if (entries.length === 0) {
+              // The dataset lists this card as downstream, but nothing the app binds
+              // reads it. Reporting success here is what made a stale listing look
+              // like a completed repoint.
+              return {
+                error: 'App does not read this DataSet',
+                skipped: true,
+                skipReason: 'does not read this DataSet',
+                success: false
+              };
+            }
+
+            const map = columnMap || {};
+            for (const entry of entries) {
+              for (const field of Array.isArray(entry.fields) ? entry.fields : []) {
+                // The app code references the stable alias; a Beast-Mode-mapped field
+                // has no columnName bridge to repair, so leave it alone.
+                if (!field || field.beastModeName != null) continue;
+                const from = field.columnName;
+                if (typeof from === 'string' && map[from] != null && map[from] !== from) {
+                  field.columnName = map[from];
+                }
+              }
+              if (targetId && String(targetId) !== String(originId)) {
+                entry.dataSetId = targetId;
+              }
+            }
+
+            // The PUT replaces the whole instance and clears any mapping the body
+            // omits, so the instance as read goes back with only the binding changed.
+            const saveRes = await fetch(`/api/apps/v1/instances/${instanceId}`, {
+              body: JSON.stringify({ ...instance, datasetsMapping: mapping }),
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              method: 'PUT'
+            });
+            if (!saveRes.ok) {
+              const text = await saveRes.text().catch(() => '');
+              return {
+                error: `PUT app instance HTTP ${saveRes.status}: ${text}`.trim(),
+                retryAfter: saveRes.headers.get('Retry-After'),
+                status: saveRes.status,
+                success: false
+              };
+            }
+
+            // The save answers with the saved instance, so the binding is verified
+            // from it rather than trusting the status code.
+            const committed = await saveRes.json().catch(() => null);
+            let saved = Array.isArray(committed?.instance?.datasetsMapping) ? committed.instance.datasetsMapping : null;
+            if (!saved) {
+              const verifyRes = await fetch(`/api/apps/v1/instances/${instanceId}`, { credentials: 'include' });
+              const fresh = verifyRes.ok ? await verifyRes.json().catch(() => null) : null;
+              saved = Array.isArray(fresh?.datasetsMapping) ? fresh.datasetsMapping : null;
+            }
+            if (!saved) return { error: 'Could not read back the saved app binding', success: false };
+            const savedByAlias = new Map(saved.map((m) => [m?.alias, m]));
+            for (const entry of entries) {
+              const after = savedByAlias.get(entry.alias);
+              if (!after || signature(after) !== signature(entry)) {
+                return { error: `App binding "${entry.alias}" did not save`, success: false };
+              }
+            }
+
+            return { success: true };
+          } catch (err) {
+            return { error: err?.message || String(err), success: false };
           }
-          if (targetId && String(targetId) !== String(originId)) {
-            entry.dataSetId = targetId;
+
+          async function readDesignMapping(designId, designVersion) {
+            if (!designId) return null;
+            const metaRes = await fetch(`/api/apps/v1/designs/${designId}`, { credentials: 'include' });
+            const version = designVersion || (metaRes.ok ? (await metaRes.json())?.latestVersion : null);
+            if (!version) return null;
+            const res = await fetch(`/api/apps/v1/designs/${designId}/versions/${version}/assets?path=manifest.json`, {
+              credentials: 'include'
+            });
+            if (!res.ok) return null;
+            const payload = await res.json();
+            // The asset endpoint answers with the manifest base64-encoded under
+            // `content`, not as the manifest itself.
+            const manifest = payload?.content
+              ? JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(payload.content), (ch) => ch.charCodeAt(0))))
+              : payload;
+            return Array.isArray(manifest?.datasetsMapping) ? manifest.datasetsMapping : null;
           }
-        }
-
-        // The PUT replaces the whole instance and clears any mapping the body
-        // omits, so the instance as read goes back with only the binding changed.
-        const saveRes = await fetch(`/api/apps/v1/instances/${instanceId}`, {
-          body: JSON.stringify({ ...instance, datasetsMapping: mapping }),
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!saveRes.ok) {
-          const text = await saveRes.text().catch(() => '');
-          return { error: `PUT app instance HTTP ${saveRes.status}: ${text}`.trim(), success: false };
-        }
-
-        // The save answers with the saved instance, so the binding is verified
-        // from it rather than trusting the status code.
-        const committed = await saveRes.json().catch(() => null);
-        let saved = Array.isArray(committed?.instance?.datasetsMapping) ? committed.instance.datasetsMapping : null;
-        if (!saved) {
-          const verifyRes = await fetch(`/api/apps/v1/instances/${instanceId}`, { credentials: 'include' });
-          const fresh = verifyRes.ok ? await verifyRes.json().catch(() => null) : null;
-          saved = Array.isArray(fresh?.datasetsMapping) ? fresh.datasetsMapping : null;
-        }
-        if (!saved) return { error: 'Could not read back the saved app binding', success: false };
-        const savedByAlias = new Map(saved.map((m) => [m?.alias, m]));
-        for (const entry of entries) {
-          const after = savedByAlias.get(entry.alias);
-          if (!after || signature(after) !== signature(entry)) {
-            return { error: `App binding "${entry.alias}" did not save`, success: false };
-          }
-        }
-
-        return { success: true };
-      } catch (err) {
-        return { error: err?.message || String(err), success: false };
-      }
-
-      async function readDesignMapping(designId, designVersion) {
-        if (!designId) return null;
-        const metaRes = await fetch(`/api/apps/v1/designs/${designId}`, { credentials: 'include' });
-        const version = designVersion || (metaRes.ok ? (await metaRes.json())?.latestVersion : null);
-        if (!version) return null;
-        const res = await fetch(`/api/apps/v1/designs/${designId}/versions/${version}/assets?path=manifest.json`, {
-          credentials: 'include'
-        });
-        if (!res.ok) return null;
-        const payload = await res.json();
-        // The asset endpoint answers with the manifest base64-encoded under
-        // `content`, not as the manifest itself.
-        const manifest = payload?.content
-          ? JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(payload.content), (ch) => ch.charCodeAt(0))))
-          : payload;
-        return Array.isArray(manifest?.datasetsMapping) ? manifest.datasetsMapping : null;
-      }
-    },
-    [instanceId, originId, targetId, columnMap || {}],
-    tabId
+        },
+        [instanceId, originId, targetId, columnMap || {}],
+        tabId
+      ),
+    { getFailure: getResultFailure, profile: RETRY_REJECTED }
   );
 }
 

@@ -33,6 +33,8 @@ import { activityLogCountLabel } from '@/utils/activityLog';
 import { ACTION_COLOR_PATTERNS } from '@/utils/constants';
 import { formatRelativeTime, formatTimestamp, getInitials } from '@/utils/general';
 import { instanceOriginFromKey } from '@/utils/instance';
+import { promisePool } from '@/utils/promisePool';
+import { RETRY_SAFE, withRetry } from '@/utils/retry';
 import IconCalendar from '@icons/calendar.svg?react';
 
 import { DataTable } from './components/DataTable';
@@ -654,18 +656,22 @@ export function ActivityLogTable() {
 
           const fetchThunks = tasks.map(
             (task) => () =>
-              getActivityLogForObject({
-                end: dateRangeEpoch.end,
-                eventType: task.eventType,
-                includeCount: !actor,
-                limit: pageSize,
-                objectId: task.objectId,
-                objectType: task.objectType,
-                offset: 0,
-                start: dateRangeEpoch.start,
-                tabId: resolvedTabId,
-                user: task.user
-              })
+              withRetry(
+                () =>
+                  getActivityLogForObject({
+                    end: dateRangeEpoch.end,
+                    eventType: task.eventType,
+                    includeCount: !actor,
+                    limit: pageSize,
+                    objectId: task.objectId,
+                    objectType: task.objectType,
+                    offset: 0,
+                    start: dateRangeEpoch.start,
+                    tabId: resolvedTabId,
+                    user: task.user
+                  }),
+                { profile: RETRY_SAFE }
+              )
                 .then((result) => ({
                   events: result?.events ?? [],
                   eventType: task.eventType,
@@ -689,7 +695,7 @@ export function ActivityLogTable() {
                 })
           );
 
-          const results = await promisePool(fetchThunks);
+          const results = (await promisePool(fetchThunks)).map((result) => result.value);
 
           const newStates = {};
           results.forEach(({ events, eventType, key, objectId, objectType, total, user }) => {
@@ -889,18 +895,22 @@ export function ActivityLogTable() {
       const resolvedTabId = await resolveTabId();
       const fetchThunks = tasksWithMore.map(
         (task) => () =>
-          getActivityLogForObject({
-            end: dateRangeEpochRef.current.end,
-            eventType: task.eventType,
-            includeCount: !actorRef.current,
-            limit: pageSize,
-            objectId: task.objectId,
-            objectType: task.objectType,
-            offset: task.offset,
-            start: dateRangeEpochRef.current.start,
-            tabId: resolvedTabId,
-            user: task.user
-          })
+          withRetry(
+            () =>
+              getActivityLogForObject({
+                end: dateRangeEpochRef.current.end,
+                eventType: task.eventType,
+                includeCount: !actorRef.current,
+                limit: pageSize,
+                objectId: task.objectId,
+                objectType: task.objectType,
+                offset: task.offset,
+                start: dateRangeEpochRef.current.start,
+                tabId: resolvedTabId,
+                user: task.user
+              }),
+            { profile: RETRY_SAFE }
+          )
             .then((result) => ({
               events: result?.events ?? [],
               key: task.key,
@@ -916,7 +926,7 @@ export function ActivityLogTable() {
             })
       );
 
-      const results = await promisePool(fetchThunks);
+      const results = (await promisePool(fetchThunks)).map((result) => result.value);
 
       setObjectStates((prev) => {
         const newStates = { ...prev };
@@ -1930,25 +1940,8 @@ function getSoftTagClassName(color) {
   }
 }
 
-/**
- * Run an array of thunks (functions returning promises) with limited concurrency.
- * Returns results in the same order as the input thunks.
- */
 function hasMorePages({ fetched, offset, pageSize, total }) {
   return total == null ? fetched === pageSize : offset < total;
-}
-
-async function promisePool(taskFns, concurrency = 6) {
-  const results = [];
-  let index = 0;
-  async function runNext() {
-    while (index < taskFns.length) {
-      const i = index++;
-      results[i] = await taskFns[i]();
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(concurrency, taskFns.length) }, runNext));
-  return results;
 }
 
 /**

@@ -14,6 +14,9 @@
 - Migrate Content's cross-input collision warning and its dataflows dialog can now exclude those dataflows.
 - Warnings that list objects in Migrate Content and Remap Columns now have a button to exclude them.
 - Remap Columns now warns when a column being remapped also exists on another input of a downstream dataflow.
+- Transfer Ownership and Duplicate User now report a single item that could not be transferred, shared, or added to a group on its own instead of failing every item in its batch.
+- Migrate Content, Remap Columns, and Migrate Beast Mode Usage now report a single Beast Mode Domo refuses on its own instead of failing every Beast Mode saved with it.
+- Bulk operations and long scans now wait and retry when Domo is rate limiting requests.
 
 ## UI Improvements
 

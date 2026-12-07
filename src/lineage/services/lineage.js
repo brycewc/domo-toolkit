@@ -1,5 +1,7 @@
 import { DomoObject } from '@/models/DomoObject';
 import { executeInPage } from '@/utils/executeInPage';
+import { promisePool } from '@/utils/promisePool';
+import { RETRY_SAFE, withRetry } from '@/utils/retry';
 
 // Which neighbor list a traversal direction is authoritative for, and the flag
 // that records it. The lineage API only fills in the side it traversed: a
@@ -164,17 +166,24 @@ export async function enrichMetadata(lineageResponse, tabId = null, existingKeys
 
   const chunkSize = 50;
 
-  const fetchDatasetBatch = async (ids) => {
-    return await executeInPage(
-      async (ids) => {
-        try {
-          const response = await fetch('/api/data/v3/datasources/bulk?part=core,rowcolcount,status,cryo', {
-            body: JSON.stringify(ids),
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            method: 'POST'
-          });
-          if (response.ok) {
+  // A batch that still fails after its retries is left unenriched rather than failing the export.
+  const fetchDatasetBatch = (ids) =>
+    withRetry(
+      () =>
+        executeInPage(
+          async (ids) => {
+            const response = await fetch('/api/data/v3/datasources/bulk?part=core,rowcolcount,status,cryo', {
+              body: JSON.stringify(ids),
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              method: 'POST'
+            });
+            if (!response.ok) {
+              const error = new Error(`Failed to fetch datasets: HTTP ${response.status}`);
+              error.status = response.status;
+              error.retryAfter = response.headers.get('Retry-After');
+              throw error;
+            }
             const data = await response.json();
             return (data.dataSources || []).map((ds) => ({
               columnCount: ds.columnCount,
@@ -193,26 +202,28 @@ export async function enrichMetadata(lineageResponse, tabId = null, existingKeys
               rowCount: ds.rowCount,
               status: ds.status
             }));
-          }
-        } catch {
-          // Bulk dataset fetch failure is non-critical
-        }
-        return [];
-      },
-      [ids],
-      tabId
-    );
-  };
+          },
+          [ids],
+          tabId
+        ),
+      { profile: RETRY_SAFE }
+    ).catch(() => []);
 
-  const fetchDataflowBatch = async (ids) => {
-    return await executeInPage(
-      async (ids) => {
-        try {
-          const response = await fetch(`/api/dataprocessing/v2/dataflows?dataFlowId=${ids.join(',')}`, {
-            credentials: 'include',
-            method: 'GET'
-          });
-          if (response.ok) {
+  const fetchDataflowBatch = (ids) =>
+    withRetry(
+      () =>
+        executeInPage(
+          async (ids) => {
+            const response = await fetch(`/api/dataprocessing/v2/dataflows?dataFlowId=${ids.join(',')}`, {
+              credentials: 'include',
+              method: 'GET'
+            });
+            if (!response.ok) {
+              const error = new Error(`Failed to fetch dataflows: HTTP ${response.status}`);
+              error.status = response.status;
+              error.retryAfter = response.headers.get('Retry-After');
+              throw error;
+            }
             const data = await response.json();
             const flows = data.onboardFlows || [];
 
@@ -256,16 +267,12 @@ export async function enrichMetadata(lineageResponse, tabId = null, existingKeys
                   : null,
               runState: df.runState
             }));
-          }
-        } catch {
-          // Bulk dataflow fetch failure is non-critical
-        }
-        return [];
-      },
-      [ids],
-      tabId
-    );
-  };
+          },
+          [ids],
+          tabId
+        ),
+      { profile: RETRY_SAFE }
+    ).catch(() => []);
 
   const applyResults = (results, entityMap) => {
     for (const { id, ...metadata } of results || []) {
@@ -301,15 +308,7 @@ export async function enrichMetadata(lineageResponse, tabId = null, existingKeys
   // Bounded concurrency: every batch goes through executeInPage, and a full
   // export can queue hundreds of them, which stalls the chrome.scripting bridge
   // if they all fire at once.
-  const CONCURRENCY = 5;
-  const workers = Array.from({ length: CONCURRENCY }, async () => {
-    while (jobs.length > 0) {
-      const job = jobs.shift();
-      if (!job) return;
-      await job();
-    }
-  });
-  await Promise.allSettled(workers);
+  await promisePool(jobs, { concurrency: 5 });
 
   return lineageResponse;
 }
@@ -361,22 +360,27 @@ export async function getLineage(entityType, entityId, maxDepth = 4, tabId = nul
   const rootKey = toMapKey(apiType, entityId);
 
   const fetchDirection = (traverseParam) =>
-    executeInPage(
-      async (entityType, entityId, maxDepth, traverseParam) => {
-        const url = `/api/data/v1/lineage/${entityType}/${entityId}?${traverseParam}&maxDepth=${maxDepth}&requestEntities=DATA_SOURCE,DATAFLOW`;
-        const response = await fetch(url, {
-          credentials: 'include',
-          method: 'GET'
-        });
-        if (!response.ok) {
-          const error = new Error(`Failed to fetch lineage: HTTP ${response.status}`);
-          error.status = response.status;
-          throw error;
-        }
-        return response.json();
-      },
-      [apiType, entityId, maxDepth, traverseParam],
-      tabId
+    withRetry(
+      () =>
+        executeInPage(
+          async (entityType, entityId, maxDepth, traverseParam) => {
+            const url = `/api/data/v1/lineage/${entityType}/${entityId}?${traverseParam}&maxDepth=${maxDepth}&requestEntities=DATA_SOURCE,DATAFLOW`;
+            const response = await fetch(url, {
+              credentials: 'include',
+              method: 'GET'
+            });
+            if (!response.ok) {
+              const error = new Error(`Failed to fetch lineage: HTTP ${response.status}`);
+              error.status = response.status;
+              error.retryAfter = response.headers.get('Retry-After');
+              throw error;
+            }
+            return response.json();
+          },
+          [apiType, entityId, maxDepth, traverseParam],
+          tabId
+        ),
+      { profile: RETRY_SAFE }
     );
 
   const [upResponse, downResponse] = await Promise.all([

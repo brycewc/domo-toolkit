@@ -91,11 +91,13 @@ export async function getActivityLogForObject({
       if (countResponse && !countResponse.ok) {
         const error = new Error(`Failed to fetch activity log count. HTTP status: ${countResponse.status}`);
         error.status = countResponse.status;
+        error.retryAfter = countResponse.headers.get('Retry-After');
         throw error;
       }
       if (!eventsResponse.ok) {
         const error = new Error(`Failed to fetch activity log events. HTTP status: ${eventsResponse.status}`);
         error.status = eventsResponse.status;
+        error.retryAfter = eventsResponse.headers.get('Retry-After');
         throw error;
       }
 

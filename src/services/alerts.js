@@ -1,5 +1,6 @@
 import { DEPENDENCY_FETCH_CONCURRENCY } from '@/utils/constants';
 import { executeInPage } from '@/utils/executeInPage';
+import { getResultFailure, RETRY_REJECTED, withRetry } from '@/utils/retry';
 
 // Carries the card or dataset the alert sits on, which ALERT's parent config reads.
 // Without a type, the ID's shape decides it: card IDs are numeric and dataset IDs are UUIDs.
@@ -393,406 +394,423 @@ export async function getRowPdpPolicies(datasetId, tabId = null) {
  * @returns {Promise<{error?: string, newId?: any, success: boolean, unhandled?: string[]}>}
  */
 export async function moveAlertToTarget({ alertId, columnMap, droppedColumns, originId, pdpMap, tabId = null, targetId }) {
-  return executeInPage(
-    async (alertId, originId, targetId, columnMap, pdpMap, droppedColumns) => {
-      const map = columnMap || {};
-      const hasColumnMap = Object.keys(map).some((k) => map[k] && map[k] !== k);
-      const dropped = new Set(Array.isArray(droppedColumns) ? droppedColumns : []);
-      const hasDrops = dropped.size > 0;
-      const remapColumn = (name) => (typeof name === 'string' && map[name] ? map[name] : name);
-      // A comma-joined column list: origin columns chosen for DROP are removed
-      // entirely, the rest are column-remapped. Trims blanks so a trailing/leading
-      // comma from a removed entry can't leave an empty column name behind.
-      const remapColumnList = (csv) =>
-        csv
-          .split(',')
-          .map((s) => s.trim())
-          .filter((s) => s && !dropped.has(s))
-          .map((s) => remapColumn(s))
-          .join(',');
+  return withRetry(
+    () =>
+      executeInPage(
+        async (alertId, originId, targetId, columnMap, pdpMap, droppedColumns) => {
+          const map = columnMap || {};
+          const hasColumnMap = Object.keys(map).some((k) => map[k] && map[k] !== k);
+          const dropped = new Set(Array.isArray(droppedColumns) ? droppedColumns : []);
+          const hasDrops = dropped.size > 0;
+          const remapColumn = (name) => (typeof name === 'string' && map[name] ? map[name] : name);
+          // A comma-joined column list: origin columns chosen for DROP are removed
+          // entirely, the rest are column-remapped. Trims blanks so a trailing/leading
+          // comma from a removed entry can't leave an empty column name behind.
+          const remapColumnList = (csv) =>
+            csv
+              .split(',')
+              .map((s) => s.trim())
+              .filter((s) => s && !dropped.has(s))
+              .map((s) => remapColumn(s))
+              .join(',');
 
-      // The alerts service discards the real reason for a 400 and returns the
-      // status phrase, so a bare "Bad Request" says nothing about which check
-      // rejected the alert, leaving the trace id the only way to find out.
-      const describeHttpError = (status, text) => {
-        let reason = (text || '').trim();
-        let toe = '';
-        try {
-          const parsed = JSON.parse(text);
-          reason = parsed?.message || '';
-          toe = parsed?.toe || '';
-        } catch {
-          // Not JSON, so keep the raw text as the reason.
-        }
-        if (!reason || reason === 'Bad Request') reason = 'Domo reported no reason';
-        return `HTTP ${status}: ${reason}${toe ? ` (Domo trace ${toe})` : ''}`;
-      };
-
-      const getRes = await fetch(`/api/social/v4/alerts/${alertId}?fields=all`);
-      if (!getRes.ok) return { error: `Failed to load alert ${alertId}: HTTP ${getRes.status}`, success: false };
-      const alert = await getRes.json();
-
-      // Translate each PDP filter group to a target policy id via pdpMap. A filter
-      // group belongs to one dataset, so the origin's group ids are meaningless on
-      // the target; the create takes only `{filterGroupId}` pointing at a target
-      // policy. A 'remove' resolution drops the group (the alert widens to all
-      // rows); a group with no resolution is skipped rather than sent with an
-      // origin id the target would reject.
-      // A contextual alert keeps no policies of its own, and the GET fills the
-      // field with the policies the CURRENT USER can access, so carrying those
-      // over would rebind the alert to specific policies. Sending none leaves
-      // Domo to mark it contextual on the target, as it was on the origin.
-      const srcGroups = alert.contextual === true || !Array.isArray(alert.filterGroups) ? [] : alert.filterGroups;
-      const resolvedGroups = [];
-      for (const g of srcGroups) {
-        const resolution = pdpMap ? pdpMap[g.filterGroupId] : null;
-        if (!resolution || resolution.action === 'remove') continue;
-        if (resolution.action === 'map' && resolution.target && resolution.target.filterGroupId != null) {
-          resolvedGroups.push({ filterGroupId: resolution.target.filterGroupId, type: resolution.target.type });
-        }
-      }
-      // Domo refuses an alert naming both the "All Rows" (open) policy and a
-      // named one on the same dataset, though an alert can already hold that pair,
-      // so the open one is left behind rather than failing the whole create.
-      const openPolicyDropped =
-        resolvedGroups.some((g) => g.type === 'user') && resolvedGroups.some((g) => g.type === 'open');
-      const filterGroups = resolvedGroups
-        .filter((g) => !(openPolicyDropped && g.type === 'open'))
-        .map((g) => ({ filterGroupId: g.filterGroupId }));
-
-      // Carry the rule configurations verbatim (Domo stores NOTIFY_* and OPERATION
-      // as-is and fills missing defaults server-side), rewriting only the column
-      // references: COLUMN_ID is a single column; ANY_ROW_PRIMARY_KEYS and
-      // ANY_ROW_METADATA_COLUMNS are comma-joined column lists whose DROP-chosen
-      // entries are removed. COLUMN_ID is the rule's metric column and can't be
-      // dropped, so it is only ever remapped.
-      const configurations = (Array.isArray(alert.configurations) ? alert.configurations : []).map((c) => {
-        if ((!hasColumnMap && !hasDrops) || !c || typeof c.value !== 'string') return c;
-        if (c.name === 'COLUMN_ID') return { ...c, value: remapColumn(c.value) };
-        if (c.name === 'ANY_ROW_PRIMARY_KEYS' || c.name === 'ANY_ROW_METADATA_COLUMNS') {
-          return { ...c, value: remapColumnList(c.value) };
-        }
-        return c;
-      });
-
-      const createBody = {
-        configurations,
-        filterGroups,
-        resourceId: targetId,
-        resourceType: alert.resourceType || 'DATASET',
-        type: alert.type
-      };
-      // Threshold-style alerts carry a top-level `filters` array; ANY_ROW alerts
-      // do not. Drop filters whose column was chosen for DROP, then repoint and
-      // column-remap the rest; omit the key entirely when none remain.
-      const srcFilters = (Array.isArray(alert.filters) ? alert.filters : [])
-        .filter(Boolean)
-        .filter((f) => !(typeof f.column === 'string' && dropped.has(f.column)))
-        .map((f) => {
-          const next = { ...f, dataSourceId: f.dataSourceId === originId ? targetId : f.dataSourceId };
-          if (hasColumnMap && typeof f.column === 'string') next.column = remapColumn(f.column);
-          return next;
-        });
-      if (srcFilters.length > 0) createBody.filters = srcFilters;
-
-      // Guard: an "Any row" alert identifies rows by its primary-key columns, so
-      // dropping every one leaves an invalid rule Domo would reject. Catch it here
-      // with a clear message rather than letting the create fail opaquely.
-      const primaryKeyConfig = configurations.find((c) => c && c.name === 'ANY_ROW_PRIMARY_KEYS');
-      if (primaryKeyConfig && typeof primaryKeyConfig.value === 'string' && primaryKeyConfig.value.trim() === '') {
-        return {
-          error:
-            'Every primary-key column was dropped, so the alert has no way to identify a row. Keep at least one primary-key column (mapped to the target) before migrating.',
-          success: false
-        };
-      }
-
-      // Guard: Domo's create rejects the whole alert with a bare HTTP 400 when a
-      // column the rule names is missing, so check them here to fail legibly.
-      // Two details of its check are mirrored, or this guard disagrees with the
-      // endpoint it stands in for: it reads the target's INDEXED schema (cached
-      // about a minute), not the latest one, so a column that hasn't finished
-      // indexing counts as missing; and its primary-key check compares exactly
-      // while its row-filter lookup ignores case. Metadata and monitor columns
-      // are left out, since Domo recomputes both.
-      const keyColumns = new Set();
-      const ruleColumns = new Set();
-      for (const c of configurations) {
-        if (!c || typeof c.value !== 'string') continue;
-        if (c.name === 'COLUMN_ID') {
-          ruleColumns.add(c.value);
-        } else if (c.name === 'ANY_ROW_PRIMARY_KEYS') {
-          for (const part of c.value.split(',')) {
-            const name = part.trim();
-            if (name) keyColumns.add(name);
-          }
-        }
-      }
-      for (const f of createBody.filters || []) {
-        if (f && typeof f.column === 'string' && f.column) ruleColumns.add(f.column);
-      }
-      if (keyColumns.size > 0 || ruleColumns.size > 0) {
-        let indexedIds = null;
-        try {
-          const schemaRes = await fetch(`/api/query/v1/datasources/${targetId}/schema/indexed`, {
-            credentials: 'include'
-          });
-          if (schemaRes.ok) {
-            const schema = await schemaRes.json();
-            const columns = schema?.tables?.[0]?.columns || [];
-            indexedIds = new Set(columns.map((col) => col?.id ?? col?.name).filter((id) => typeof id === 'string'));
-          }
-        } catch {
-          indexedIds = null;
-        }
-        // A schema with no columns at all is a dataset that hasn't finished
-        // indexing rather than one that lost its columns, and every column check
-        // below would fail on it, so say that instead of naming them all.
-        if (indexedIds && indexedIds.size === 0) {
-          return {
-            error:
-              "The target dataset isn't reporting any columns yet, so Domo would reject the alert. It is most likely still indexing after an update; retry once it finishes.",
-            success: false
+          // The alerts service discards the real reason for a 400 and returns the
+          // status phrase, so a bare "Bad Request" says nothing about which check
+          // rejected the alert, leaving the trace id the only way to find out.
+          const describeHttpError = (status, text) => {
+            let reason = (text || '').trim();
+            let toe = '';
+            try {
+              const parsed = JSON.parse(text);
+              reason = parsed?.message || '';
+              toe = parsed?.toe || '';
+            } catch {
+              // Not JSON, so keep the raw text as the reason.
+            }
+            if (!reason || reason === 'Bad Request') reason = 'Domo reported no reason';
+            return `HTTP ${status}: ${reason}${toe ? ` (Domo trace ${toe})` : ''}`;
           };
-        }
-        // Only enforce when the schema actually resolved; if the fetch failed,
-        // fall through and let the create attempt surface any error.
-        if (indexedIds) {
-          const lowercased = new Set([...indexedIds].map((id) => id.toLowerCase()));
-          const missing = [
-            ...[...keyColumns].filter((name) => !indexedIds.has(name)),
-            ...[...ruleColumns].filter((name) => !lowercased.has(name.toLowerCase()))
-          ];
-          if (missing.length > 0) {
-            const plural = missing.length > 1;
+
+          const getRes = await fetch(`/api/social/v4/alerts/${alertId}?fields=all`);
+          if (!getRes.ok) {
             return {
-              error: `The target dataset isn't exposing ${plural ? 'columns' : 'a column'} the alert reads: ${missing.join(', ')}. If it just updated, let it finish indexing and retry; otherwise map ${plural ? 'them' : 'it'} on the remap step, or remove the reference before migrating.`,
+              error: `Failed to load alert ${alertId}: HTTP ${getRes.status}`,
+              retryAfter: getRes.headers.get('Retry-After'),
+              status: getRes.status,
               success: false
             };
           }
-        }
-      }
+          const alert = await getRes.json();
 
-      // Pre-flight: a WORKFLOW action targets one specific workflow model version,
-      // and Domo rejects recreating the action (opaque HTTP 400) when that version
-      // is not the workflow's currently-enabled one. Check each workflow action's
-      // version up front so a disabled/undeployed version fails with a legible
-      // reason and nothing is created, rather than creating the alert and rolling
-      // it back on the eventual 400. Each action's detail is cached here so Step 2
-      // reuses it instead of re-fetching. When the workflow lookup can't resolve
-      // (fetch failed, unexpected shape), the check is skipped rather than blocking
-      // a move that might otherwise succeed.
-      const srcActions = Array.isArray(alert.actions) ? alert.actions : [];
-      const actionDetails = new Map();
-      for (const a of srcActions) {
-        if (!a || a.id == null) continue;
-        let detail;
-        try {
-          const detRes = await fetch(`/api/social/v4/alerts/${alertId}/actions/${a.id}`);
-          if (!detRes.ok) continue;
-          detail = await detRes.json();
-        } catch {
-          continue;
-        }
-        actionDetails.set(a.id, detail);
-        const meta = detail?.metadata || {};
-        if (a.type !== 'WORKFLOW' || !meta.modelId || !meta.modelVersion) continue;
-        let versionEnabled = null;
-        try {
-          const modelRes = await fetch(`/api/workflow/v1/models/${meta.modelId}`);
-          if (modelRes.ok) {
-            const model = await modelRes.json();
-            const versions = Array.isArray(model?.versions) ? model.versions : [];
-            const match = versions.find((v) => v && v.version === meta.modelVersion);
-            versionEnabled = match ? match.active === true : false;
+          // Translate each PDP filter group to a target policy id via pdpMap. A filter
+          // group belongs to one dataset, so the origin's group ids are meaningless on
+          // the target; the create takes only `{filterGroupId}` pointing at a target
+          // policy. A 'remove' resolution drops the group (the alert widens to all
+          // rows); a group with no resolution is skipped rather than sent with an
+          // origin id the target would reject.
+          // A contextual alert keeps no policies of its own, and the GET fills the
+          // field with the policies the CURRENT USER can access, so carrying those
+          // over would rebind the alert to specific policies. Sending none leaves
+          // Domo to mark it contextual on the target, as it was on the origin.
+          const srcGroups = alert.contextual === true || !Array.isArray(alert.filterGroups) ? [] : alert.filterGroups;
+          const resolvedGroups = [];
+          for (const g of srcGroups) {
+            const resolution = pdpMap ? pdpMap[g.filterGroupId] : null;
+            if (!resolution || resolution.action === 'remove') continue;
+            if (resolution.action === 'map' && resolution.target && resolution.target.filterGroupId != null) {
+              resolvedGroups.push({ filterGroupId: resolution.target.filterGroupId, type: resolution.target.type });
+            }
           }
-        } catch {
-          versionEnabled = null;
-        }
-        if (versionEnabled === false) {
-          return {
-            error: `The alert's Workflow action uses workflow version ${meta.modelVersion}, which is not currently enabled (it may be disabled, undeployed, or removed). Enable that version in the workflow, then retry. Nothing was migrated.`,
-            success: false
+          // Domo refuses an alert naming both the "All Rows" (open) policy and a
+          // named one on the same dataset, though an alert can already hold that pair,
+          // so the open one is left behind rather than failing the whole create.
+          const openPolicyDropped =
+            resolvedGroups.some((g) => g.type === 'user') && resolvedGroups.some((g) => g.type === 'open');
+          const filterGroups = resolvedGroups
+            .filter((g) => !(openPolicyDropped && g.type === 'open'))
+            .map((g) => ({ filterGroupId: g.filterGroupId }));
+
+          // Carry the rule configurations verbatim (Domo stores NOTIFY_* and OPERATION
+          // as-is and fills missing defaults server-side), rewriting only the column
+          // references: COLUMN_ID is a single column; ANY_ROW_PRIMARY_KEYS and
+          // ANY_ROW_METADATA_COLUMNS are comma-joined column lists whose DROP-chosen
+          // entries are removed. COLUMN_ID is the rule's metric column and can't be
+          // dropped, so it is only ever remapped.
+          const configurations = (Array.isArray(alert.configurations) ? alert.configurations : []).map((c) => {
+            if ((!hasColumnMap && !hasDrops) || !c || typeof c.value !== 'string') return c;
+            if (c.name === 'COLUMN_ID') return { ...c, value: remapColumn(c.value) };
+            if (c.name === 'ANY_ROW_PRIMARY_KEYS' || c.name === 'ANY_ROW_METADATA_COLUMNS') {
+              return { ...c, value: remapColumnList(c.value) };
+            }
+            return c;
+          });
+
+          const createBody = {
+            configurations,
+            filterGroups,
+            resourceId: targetId,
+            resourceType: alert.resourceType || 'DATASET',
+            type: alert.type
           };
-        }
-      }
-
-      // Step 1: base create. On failure the original is untouched.
-      const createRes = await fetch('/api/social/v4/alerts', {
-        body: JSON.stringify(createBody),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST'
-      });
-      if (!createRes.ok) {
-        const text = await createRes.text().catch(() => '');
-        return { error: `Create failed: ${describeHttpError(createRes.status, text)}`, success: false };
-      }
-      const created = await createRes.json().catch(() => null);
-      const newId = created?.id ?? null;
-      if (newId == null) return { error: 'Alert create returned no id; original left intact', success: false };
-
-      // Step 2: recreate each notification action, reusing the detail already
-      // fetched in the pre-flight (the list/GET return actions with empty metadata;
-      // the real metadata only comes from the per-action detail). Post
-      // `{type, ...metadata}` minus `triggerId` so Domo provisions a fresh trigger
-      // bound to the new alert. Actions are critical, so a failure rolls the whole
-      // move back (delete the new alert, keep the original).
-      for (const a of srcActions) {
-        if (!a || a.id == null) continue;
-        let failed = false;
-        try {
-          let detail = actionDetails.get(a.id);
-          if (!detail) {
-            const detRes = await fetch(`/api/social/v4/alerts/${alertId}/actions/${a.id}`);
-            if (detRes.ok) detail = await detRes.json();
-          }
-          if (!detail) {
-            failed = true;
-          } else {
-            const meta = { ...(detail.metadata || {}) };
-            delete meta.triggerId;
-            const actRes = await fetch(`/api/social/v4/alerts/${newId}/actions`, {
-              body: JSON.stringify({ type: a.type, ...meta }),
-              headers: { 'Content-Type': 'application/json' },
-              method: 'POST'
+          // Threshold-style alerts carry a top-level `filters` array; ANY_ROW alerts
+          // do not. Drop filters whose column was chosen for DROP, then repoint and
+          // column-remap the rest; omit the key entirely when none remain.
+          const srcFilters = (Array.isArray(alert.filters) ? alert.filters : [])
+            .filter(Boolean)
+            .filter((f) => !(typeof f.column === 'string' && dropped.has(f.column)))
+            .map((f) => {
+              const next = { ...f, dataSourceId: f.dataSourceId === originId ? targetId : f.dataSourceId };
+              if (hasColumnMap && typeof f.column === 'string') next.column = remapColumn(f.column);
+              return next;
             });
-            if (!actRes.ok) failed = true;
-          }
-        } catch {
-          failed = true;
-        }
-        if (failed) {
-          await fetch(`/api/social/v4/alerts/${newId}`, { method: 'DELETE' }).catch(() => {});
-          const hint =
-            a.type === 'WORKFLOW' ? ' (its workflow version may be disabled or undeployed; enable it and retry)' : '';
-          return {
-            error: `Could not recreate the ${a.type ? `${a.type} ` : ''}action on the new alert${hint}; move rolled back and original ${alertId} kept`,
-            success: false
-          };
-        }
-      }
+          if (srcFilters.length > 0) createBody.filters = srcFilters;
 
-      const unhandled = [];
-      if (openPolicyDropped) {
-        unhandled.push('the "All Rows" policy was left off, since Domo won\'t take it alongside named policies');
-      }
-
-      // Step 3a: copy the custom message template, if the original has one. The GET
-      // returns an empty body when there is no custom template.
-      try {
-        const mtRes = await fetch(`/api/social/v4/alerts/${alertId}/message-template`);
-        if (mtRes.ok) {
-          const mt = await mtRes.json().catch(() => null);
-          if (mt && (mt.body || mt.header || mt.footer)) {
-            const putRes = await fetch(`/api/social/v4/alerts/${newId}/message-template`, {
-              body: JSON.stringify({
-                body: mt.body || '',
-                footer: mt.footer || '',
-                formulas: mt.formulas || {},
-                header: mt.header || ''
-              }),
-              headers: { 'Content-Type': 'application/json' },
-              method: 'PUT'
-            });
-            if (!putRes.ok) unhandled.push('message template not copied');
+          // Guard: an "Any row" alert identifies rows by its primary-key columns, so
+          // dropping every one leaves an invalid rule Domo would reject. Catch it here
+          // with a clear message rather than letting the create fail opaquely.
+          const primaryKeyConfig = configurations.find((c) => c && c.name === 'ANY_ROW_PRIMARY_KEYS');
+          if (primaryKeyConfig && typeof primaryKeyConfig.value === 'string' && primaryKeyConfig.value.trim() === '') {
+            return {
+              error:
+                'Every primary-key column was dropped, so the alert has no way to identify a row. Keep at least one primary-key column (mapped to the target) before migrating.',
+              success: false
+            };
           }
-        }
-      } catch {
-        unhandled.push('message template not copied');
-      }
 
-      // Step 3b: copy subscribers. The creator is auto-subscribed on create; POST
-      // adds each additional origin subscriber (PUT only edits the caller's own
-      // subscription, so it can't add others).
-      try {
-        const existingRes = await fetch(`/api/social/v4/alerts/${newId}/subscriptions`);
-        const existing = existingRes.ok ? await existingRes.json().catch(() => []) : [];
-        const existingIds = new Set((Array.isArray(existing) ? existing : []).map((s) => String(s.subscriberId)));
-        const srcSubs = Array.isArray(alert.subscriptions) ? alert.subscriptions : [];
-        let digestsSkipped = 0;
-        for (const s of srcSubs) {
-          if (!s || s.subscriberId == null) continue;
-          const type = s.type || 'USER';
-          // A DAILY/WEEKLY row is the subscriber's own digest schedule, not a
-          // subscription held on the alert, and Domo ignores the subscriber id on
-          // one: it puts the digest on the CALLER's schedule. Copying one would
-          // subscribe whoever ran the migration in place of the person who set it.
-          if (type === 'DAILY' || type === 'WEEKLY') {
-            digestsSkipped++;
-            continue;
+          // Guard: Domo's create rejects the whole alert with a bare HTTP 400 when a
+          // column the rule names is missing, so check them here to fail legibly.
+          // Two details of its check are mirrored, or this guard disagrees with the
+          // endpoint it stands in for: it reads the target's INDEXED schema (cached
+          // about a minute), not the latest one, so a column that hasn't finished
+          // indexing counts as missing; and its primary-key check compares exactly
+          // while its row-filter lookup ignores case. Metadata and monitor columns
+          // are left out, since Domo recomputes both.
+          const keyColumns = new Set();
+          const ruleColumns = new Set();
+          for (const c of configurations) {
+            if (!c || typeof c.value !== 'string') continue;
+            if (c.name === 'COLUMN_ID') {
+              ruleColumns.add(c.value);
+            } else if (c.name === 'ANY_ROW_PRIMARY_KEYS') {
+              for (const part of c.value.split(',')) {
+                const name = part.trim();
+                if (name) keyColumns.add(name);
+              }
+            }
           }
-          if (existingIds.has(String(s.subscriberId))) continue;
-          const subRes = await fetch(`/api/social/v4/alerts/${newId}/subscriptions`, {
-            body: JSON.stringify({
-              subscribedBy: s.subscribedBy,
-              subscriberId: String(s.subscriberId),
-              type
-            }),
+          for (const f of createBody.filters || []) {
+            if (f && typeof f.column === 'string' && f.column) ruleColumns.add(f.column);
+          }
+          if (keyColumns.size > 0 || ruleColumns.size > 0) {
+            let indexedIds = null;
+            try {
+              const schemaRes = await fetch(`/api/query/v1/datasources/${targetId}/schema/indexed`, {
+                credentials: 'include'
+              });
+              if (schemaRes.ok) {
+                const schema = await schemaRes.json();
+                const columns = schema?.tables?.[0]?.columns || [];
+                indexedIds = new Set(columns.map((col) => col?.id ?? col?.name).filter((id) => typeof id === 'string'));
+              }
+            } catch {
+              indexedIds = null;
+            }
+            // A schema with no columns at all is a dataset that hasn't finished
+            // indexing rather than one that lost its columns, and every column check
+            // below would fail on it, so say that instead of naming them all.
+            if (indexedIds && indexedIds.size === 0) {
+              return {
+                error:
+                  "The target dataset isn't reporting any columns yet, so Domo would reject the alert. It is most likely still indexing after an update; retry once it finishes.",
+                success: false
+              };
+            }
+            // Only enforce when the schema actually resolved; if the fetch failed,
+            // fall through and let the create attempt surface any error.
+            if (indexedIds) {
+              const lowercased = new Set([...indexedIds].map((id) => id.toLowerCase()));
+              const missing = [
+                ...[...keyColumns].filter((name) => !indexedIds.has(name)),
+                ...[...ruleColumns].filter((name) => !lowercased.has(name.toLowerCase()))
+              ];
+              if (missing.length > 0) {
+                const plural = missing.length > 1;
+                return {
+                  error: `The target dataset isn't exposing ${plural ? 'columns' : 'a column'} the alert reads: ${missing.join(', ')}. If it just updated, let it finish indexing and retry; otherwise map ${plural ? 'them' : 'it'} on the remap step, or remove the reference before migrating.`,
+                  success: false
+                };
+              }
+            }
+          }
+
+          // Pre-flight: a WORKFLOW action targets one specific workflow model version,
+          // and Domo rejects recreating the action (opaque HTTP 400) when that version
+          // is not the workflow's currently-enabled one. Check each workflow action's
+          // version up front so a disabled/undeployed version fails with a legible
+          // reason and nothing is created, rather than creating the alert and rolling
+          // it back on the eventual 400. Each action's detail is cached here so Step 2
+          // reuses it instead of re-fetching. When the workflow lookup can't resolve
+          // (fetch failed, unexpected shape), the check is skipped rather than blocking
+          // a move that might otherwise succeed.
+          const srcActions = Array.isArray(alert.actions) ? alert.actions : [];
+          const actionDetails = new Map();
+          for (const a of srcActions) {
+            if (!a || a.id == null) continue;
+            let detail;
+            try {
+              const detRes = await fetch(`/api/social/v4/alerts/${alertId}/actions/${a.id}`);
+              if (!detRes.ok) continue;
+              detail = await detRes.json();
+            } catch {
+              continue;
+            }
+            actionDetails.set(a.id, detail);
+            const meta = detail?.metadata || {};
+            if (a.type !== 'WORKFLOW' || !meta.modelId || !meta.modelVersion) continue;
+            let versionEnabled = null;
+            try {
+              const modelRes = await fetch(`/api/workflow/v1/models/${meta.modelId}`);
+              if (modelRes.ok) {
+                const model = await modelRes.json();
+                const versions = Array.isArray(model?.versions) ? model.versions : [];
+                const match = versions.find((v) => v && v.version === meta.modelVersion);
+                versionEnabled = match ? match.active === true : false;
+              }
+            } catch {
+              versionEnabled = null;
+            }
+            if (versionEnabled === false) {
+              return {
+                error: `The alert's Workflow action uses workflow version ${meta.modelVersion}, which is not currently enabled (it may be disabled, undeployed, or removed). Enable that version in the workflow, then retry. Nothing was migrated.`,
+                success: false
+              };
+            }
+          }
+
+          // Step 1: base create. On failure the original is untouched.
+          const createRes = await fetch('/api/social/v4/alerts', {
+            body: JSON.stringify(createBody),
             headers: { 'Content-Type': 'application/json' },
             method: 'POST'
           });
-          if (!subRes.ok) unhandled.push(`subscriber ${s.subscriberId} not copied`);
-        }
-        if (digestsSkipped > 0) {
-          unhandled.push(
-            `${digestsSkipped} daily/weekly digest subscription${digestsSkipped === 1 ? '' : 's'} not moved, since Domo ties those to each person's own schedule`
+          if (!createRes.ok) {
+            const text = await createRes.text().catch(() => '');
+            // Nothing exists yet at this step, so this is the one write failure safe to retry.
+            return {
+              error: `Create failed: ${describeHttpError(createRes.status, text)}`,
+              retryAfter: createRes.headers.get('Retry-After'),
+              status: createRes.status,
+              success: false
+            };
+          }
+          const created = await createRes.json().catch(() => null);
+          const newId = created?.id ?? null;
+          if (newId == null) return { error: 'Alert create returned no id; original left intact', success: false };
+
+          // Step 2: recreate each notification action, reusing the detail already
+          // fetched in the pre-flight (the list/GET return actions with empty metadata;
+          // the real metadata only comes from the per-action detail). Post
+          // `{type, ...metadata}` minus `triggerId` so Domo provisions a fresh trigger
+          // bound to the new alert. Actions are critical, so a failure rolls the whole
+          // move back (delete the new alert, keep the original).
+          for (const a of srcActions) {
+            if (!a || a.id == null) continue;
+            let failed = false;
+            try {
+              let detail = actionDetails.get(a.id);
+              if (!detail) {
+                const detRes = await fetch(`/api/social/v4/alerts/${alertId}/actions/${a.id}`);
+                if (detRes.ok) detail = await detRes.json();
+              }
+              if (!detail) {
+                failed = true;
+              } else {
+                const meta = { ...(detail.metadata || {}) };
+                delete meta.triggerId;
+                const actRes = await fetch(`/api/social/v4/alerts/${newId}/actions`, {
+                  body: JSON.stringify({ type: a.type, ...meta }),
+                  headers: { 'Content-Type': 'application/json' },
+                  method: 'POST'
+                });
+                if (!actRes.ok) failed = true;
+              }
+            } catch {
+              failed = true;
+            }
+            if (failed) {
+              await fetch(`/api/social/v4/alerts/${newId}`, { method: 'DELETE' }).catch(() => {});
+              const hint =
+                a.type === 'WORKFLOW' ? ' (its workflow version may be disabled or undeployed; enable it and retry)' : '';
+              return {
+                error: `Could not recreate the ${a.type ? `${a.type} ` : ''}action on the new alert${hint}; move rolled back and original ${alertId} kept`,
+                success: false
+              };
+            }
+          }
+
+          const unhandled = [];
+          if (openPolicyDropped) {
+            unhandled.push('the "All Rows" policy was left off, since Domo won\'t take it alongside named policies');
+          }
+
+          // Step 3a: copy the custom message template, if the original has one. The GET
+          // returns an empty body when there is no custom template.
+          try {
+            const mtRes = await fetch(`/api/social/v4/alerts/${alertId}/message-template`);
+            if (mtRes.ok) {
+              const mt = await mtRes.json().catch(() => null);
+              if (mt && (mt.body || mt.header || mt.footer)) {
+                const putRes = await fetch(`/api/social/v4/alerts/${newId}/message-template`, {
+                  body: JSON.stringify({
+                    body: mt.body || '',
+                    footer: mt.footer || '',
+                    formulas: mt.formulas || {},
+                    header: mt.header || ''
+                  }),
+                  headers: { 'Content-Type': 'application/json' },
+                  method: 'PUT'
+                });
+                if (!putRes.ok) unhandled.push('message template not copied');
+              }
+            }
+          } catch {
+            unhandled.push('message template not copied');
+          }
+
+          // Step 3b: copy subscribers. The creator is auto-subscribed on create; POST
+          // adds each additional origin subscriber (PUT only edits the caller's own
+          // subscription, so it can't add others).
+          try {
+            const existingRes = await fetch(`/api/social/v4/alerts/${newId}/subscriptions`);
+            const existing = existingRes.ok ? await existingRes.json().catch(() => []) : [];
+            const existingIds = new Set((Array.isArray(existing) ? existing : []).map((s) => String(s.subscriberId)));
+            const srcSubs = Array.isArray(alert.subscriptions) ? alert.subscriptions : [];
+            let digestsSkipped = 0;
+            for (const s of srcSubs) {
+              if (!s || s.subscriberId == null) continue;
+              const type = s.type || 'USER';
+              // A DAILY/WEEKLY row is the subscriber's own digest schedule, not a
+              // subscription held on the alert, and Domo ignores the subscriber id on
+              // one: it puts the digest on the CALLER's schedule. Copying one would
+              // subscribe whoever ran the migration in place of the person who set it.
+              if (type === 'DAILY' || type === 'WEEKLY') {
+                digestsSkipped++;
+                continue;
+              }
+              if (existingIds.has(String(s.subscriberId))) continue;
+              const subRes = await fetch(`/api/social/v4/alerts/${newId}/subscriptions`, {
+                body: JSON.stringify({
+                  subscribedBy: s.subscribedBy,
+                  subscriberId: String(s.subscriberId),
+                  type
+                }),
+                headers: { 'Content-Type': 'application/json' },
+                method: 'POST'
+              });
+              if (!subRes.ok) unhandled.push(`subscriber ${s.subscriberId} not copied`);
+            }
+            if (digestsSkipped > 0) {
+              unhandled.push(
+                `${digestsSkipped} daily/weekly digest subscription${digestsSkipped === 1 ? '' : 's'} not moved, since Domo ties those to each person's own schedule`
+              );
+            }
+          } catch {
+            unhandled.push('subscribers not copied');
+          }
+
+          // Step 3c: drop the auto-subscription Domo gives whoever creates an alert,
+          // unless that person subscribed to the original too. Runs before the owner
+          // is handed back, while the caller still owns the new alert and can manage
+          // its subscriptions.
+          const currentUserId = window.bootstrap?.currentUser?.USER_ID ?? created?.owner ?? null;
+          const alreadySubscribed = (Array.isArray(alert.subscriptions) ? alert.subscriptions : []).some(
+            (sub) => sub && (sub.type || 'USER') === 'USER' && String(sub.subscriberId) === String(currentUserId)
           );
-        }
-      } catch {
-        unhandled.push('subscribers not copied');
-      }
+          if (currentUserId != null && !alreadySubscribed) {
+            try {
+              const unsubRes = await fetch(
+                `/api/social/v4/alerts/${newId}/subscriptions?type=USER&subscriberId=${encodeURIComponent(currentUserId)}`,
+                { method: 'DELETE' }
+              );
+              if (!unsubRes.ok) unhandled.push('your own subscription to the new alert was not removed');
+            } catch {
+              unhandled.push('your own subscription to the new alert was not removed');
+            }
+          }
 
-      // Step 3c: drop the auto-subscription Domo gives whoever creates an alert,
-      // unless that person subscribed to the original too. Runs before the owner
-      // is handed back, while the caller still owns the new alert and can manage
-      // its subscriptions.
-      const currentUserId = window.bootstrap?.currentUser?.USER_ID ?? created?.owner ?? null;
-      const alreadySubscribed = (Array.isArray(alert.subscriptions) ? alert.subscriptions : []).some(
-        (sub) => sub && (sub.type || 'USER') === 'USER' && String(sub.subscriberId) === String(currentUserId)
-      );
-      if (currentUserId != null && !alreadySubscribed) {
-        try {
-          const unsubRes = await fetch(
-            `/api/social/v4/alerts/${newId}/subscriptions?type=USER&subscriberId=${encodeURIComponent(currentUserId)}`,
-            { method: 'DELETE' }
-          );
-          if (!unsubRes.ok) unhandled.push('your own subscription to the new alert was not removed');
-        } catch {
-          unhandled.push('your own subscription to the new alert was not removed');
-        }
-      }
+          // Step 3d: restore name and owner (the create defaults the name to the rule's
+          // auto-name and sets owner to the caller).
+          try {
+            const patchBody = { id: newId };
+            if (alert.name) patchBody.name = alert.name;
+            if (alert.owner != null) patchBody.owner = alert.owner;
+            if (patchBody.name != null || patchBody.owner != null) {
+              const patchRes = await fetch(`/api/social/v4/alerts/${newId}`, {
+                body: JSON.stringify(patchBody),
+                headers: { 'Content-Type': 'application/json' },
+                method: 'PATCH'
+              });
+              if (!patchRes.ok) unhandled.push('name/owner not restored');
+            }
+          } catch {
+            unhandled.push('name/owner not restored');
+          }
 
-      // Step 3d: restore name and owner (the create defaults the name to the rule's
-      // auto-name and sets owner to the caller).
-      try {
-        const patchBody = { id: newId };
-        if (alert.name) patchBody.name = alert.name;
-        if (alert.owner != null) patchBody.owner = alert.owner;
-        if (patchBody.name != null || patchBody.owner != null) {
-          const patchRes = await fetch(`/api/social/v4/alerts/${newId}`, {
-            body: JSON.stringify(patchBody),
-            headers: { 'Content-Type': 'application/json' },
-            method: 'PATCH'
-          });
-          if (!patchRes.ok) unhandled.push('name/owner not restored');
-        }
-      } catch {
-        unhandled.push('name/owner not restored');
-      }
-
-      // Step 4: delete the original now that the new alert is fully in place.
-      const delRes = await fetch(`/api/social/v4/alerts/${alertId}`, { method: 'DELETE' });
-      if (!delRes.ok) {
-        return {
-          error: `New alert ${newId} created, but deleting original ${alertId} failed: HTTP ${delRes.status}`,
-          newId,
-          success: false
-        };
-      }
-      return unhandled.length > 0 ? { newId, success: true, unhandled } : { newId, success: true };
-    },
-    [alertId, originId, targetId, columnMap, pdpMap, droppedColumns],
-    tabId
+          // Step 4: delete the original now that the new alert is fully in place.
+          const delRes = await fetch(`/api/social/v4/alerts/${alertId}`, { method: 'DELETE' });
+          if (!delRes.ok) {
+            return {
+              error: `New alert ${newId} created, but deleting original ${alertId} failed: HTTP ${delRes.status}`,
+              newId,
+              success: false
+            };
+          }
+          return unhandled.length > 0 ? { newId, success: true, unhandled } : { newId, success: true };
+        },
+        [alertId, originId, targetId, columnMap, pdpMap, droppedColumns],
+        tabId
+      ),
+    { getFailure: getResultFailure, profile: RETRY_REJECTED }
   );
 }
 

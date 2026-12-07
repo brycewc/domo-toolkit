@@ -1,6 +1,11 @@
+import { batchWithFallback, summarizeOutcomes } from '@/utils/batchWithFallback';
 import { beastModeSaveTarget } from '@/utils/beastModeLinks';
 import { DEPENDENCY_FETCH_CONCURRENCY } from '@/utils/constants';
 import { executeInPage } from '@/utils/executeInPage';
+import { httpError } from '@/utils/httpError';
+import { promisePool } from '@/utils/promisePool';
+import { requestInPage } from '@/utils/requestInPage';
+import { RETRY_SAFE, withRetry } from '@/utils/retry';
 
 /**
  * Bulk-delete function templates (Beast Modes and/or Variables) in a single
@@ -74,7 +79,12 @@ export async function createDatasetFunctions({ functions, tabId = null }) {
       });
       if (!response.ok) {
         const text = await response.text().catch(() => '');
-        return { error: `HTTP ${response.status}: ${text}`.trim(), ok: false };
+        return {
+          error: `HTTP ${response.status}: ${text}`.trim(),
+          ok: false,
+          retryAfter: response.headers.get('Retry-After'),
+          status: response.status
+        };
       }
       // A create that answers without a JSON body still created the Beast Modes;
       // the caller falls back to reading them back by name.
@@ -83,7 +93,7 @@ export async function createDatasetFunctions({ functions, tabId = null }) {
     [create],
     tabId
   );
-  if (!result?.ok) throw new Error(result?.error || 'The Beast Modes could not be created');
+  if (!result?.ok) throw httpError(result?.error || 'The Beast Modes could not be created', result);
   return result.data;
 }
 
@@ -669,20 +679,15 @@ export async function getOwnedFunctions(userId, tabId = null) {
 export async function hydrateFunctionTemplates(beastModes, tabId) {
   const failures = new Map();
   const templates = new Map();
-  const queue = [...beastModes];
-  const CONCURRENCY = 5;
-  const workers = Array.from({ length: CONCURRENCY }, async () => {
-    while (queue.length > 0) {
-      const bm = queue.shift();
-      if (!bm) return;
-      try {
-        templates.set(String(bm.id), await getFunctionTemplate(bm.id, tabId));
-      } catch (error) {
-        failures.set(String(bm.id), error);
-      }
-    }
+  const results = await promisePool(
+    beastModes.map((bm) => () => withRetry(() => getFunctionTemplate(bm.id, tabId), { profile: RETRY_SAFE })),
+    { concurrency: 5 }
+  );
+  results.forEach((result, index) => {
+    const id = String(beastModes[index].id);
+    if (result.status === 'fulfilled') templates.set(id, result.value);
+    else failures.set(id, result.reason);
   });
-  await Promise.allSettled(workers);
   return { failures, templates };
 }
 
@@ -698,36 +703,19 @@ export async function hydrateFunctionTemplates(beastModes, tabId) {
  * @returns {Promise<{errors: Array, failed: number, succeeded: number}>}
  */
 export async function transferFunctions(functions, fromUserId, toUserId, tabId = null) {
-  return executeInPage(
-    async (functions, toUserId) => {
-      const errors = [];
-      const chunkSize = 100;
-      let succeeded = 0;
-
-      const updates = functions.map((func) => ({ ...func, owner: toUserId }));
-
-      // Transfer in batches
-      const bulkUrl = '/api/query/v1/functions/bulk/template';
-      for (let i = 0; i < updates.length; i += chunkSize) {
-        const chunk = updates.slice(i, i + chunkSize);
-        try {
-          const response = await fetch(bulkUrl, {
-            body: JSON.stringify({ update: chunk }),
-            headers: { 'Content-Type': 'application/json' },
-            method: 'POST'
-          });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          succeeded += chunk.length;
-        } catch (error) {
-          chunk.forEach((f) => errors.push({ error: error.message, id: f.id }));
-        }
-      }
-
-      return { errors, failed: errors.length, succeeded };
-    },
-    [functions, toUserId],
-    tabId
-  );
+  const send = (chunk) =>
+    requestInPage(
+      '/api/query/v1/functions/bulk/template',
+      { body: { update: chunk.map((func) => ({ ...func, owner: toUserId })) }, method: 'POST' },
+      tabId
+    );
+  const outcomes = await batchWithFallback(functions, {
+    chunkSize: 100,
+    profile: RETRY_SAFE,
+    sendBatch: send,
+    sendOne: (func) => send([func])
+  });
+  return summarizeOutcomes(outcomes, (func) => func.id);
 }
 
 /**
@@ -771,11 +759,4 @@ export async function updateDatasetFunctions({ functions, tabId = null }) {
     tabId
   );
   if (!result?.ok) throw httpError(result?.error || 'The Beast Modes could not be updated', result);
-}
-
-function httpError(message, result) {
-  const error = new Error(message);
-  if (result?.retryAfter != null) error.retryAfter = result.retryAfter;
-  if (result?.status != null) error.status = result.status;
-  return error;
 }

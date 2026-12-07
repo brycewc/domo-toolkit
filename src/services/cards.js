@@ -1,7 +1,11 @@
 import { parseBeastModeLinks, rootCardIdsFor } from '@/utils/beastModeLinks';
-import { DEPENDENCY_FETCH_CONCURRENCY, EXPORT_FORMATS } from '@/utils/constants';
+import { EXPORT_FORMATS } from '@/utils/constants';
 import { isDatasetTypeId } from '@/utils/datasetTypes';
 import { executeInPage } from '@/utils/executeInPage';
+import { httpError } from '@/utils/httpError';
+import { swapOwnersInChunks } from '@/utils/ownerSwap';
+import { promisePool } from '@/utils/promisePool';
+import { RETRY_SAFE, withRetry } from '@/utils/retry';
 
 import { extractPageContentIds, getFormsForPage, getQueuesForPage, getWorkflowsForPage } from './appStudio';
 import { getFunctionTemplate } from './functions';
@@ -223,7 +227,12 @@ export async function getCardDefinition({ cardId, tabId = null }) {
         } catch {
           // Not JSON, so fall back to the status below.
         }
-        return { error: reason || `HTTP ${response.status}`, ok: false };
+        return {
+          error: reason || `HTTP ${response.status}`,
+          ok: false,
+          retryAfter: response.headers.get('Retry-After'),
+          status: response.status
+        };
       }
       return { definition: JSON.parse(body), ok: true };
     },
@@ -231,7 +240,7 @@ export async function getCardDefinition({ cardId, tabId = null }) {
     tabId
   );
   if (!result?.ok) {
-    throw new Error(`Could not read the definition of card ${cardId}: ${result?.error || 'no result from the page'}`);
+    throw httpError(`Could not read the definition of card ${cardId}: ${result?.error || 'no result from the page'}`, result);
   }
   return result.definition;
 }
@@ -460,20 +469,17 @@ export async function getCardsForObject({ metadata, objectId, objectType, parts 
 
     // Each output is its own page round-trip, so they run together and are
     // deduped afterwards in output order rather than as they arrive.
-    const perOutput = new Array(outputs.length);
-    let next = 0;
-    await Promise.all(
-      Array.from({ length: Math.min(DEPENDENCY_FETCH_CONCURRENCY, outputs.length) }, async () => {
-        while (next < outputs.length) {
-          const index = next++;
-          perOutput[index] = await getCardsForObject({
-            objectId: outputs[index].dataSourceId,
-            objectType: 'DATA_SOURCE',
-            tabId
-          });
-        }
-      })
+    const settled = await promisePool(
+      outputs.map(
+        (output) => () =>
+          withRetry(() => getCardsForObject({ objectId: output.dataSourceId, objectType: 'DATA_SOURCE', tabId }), {
+            profile: RETRY_SAFE
+          })
+      )
     );
+    const failed = settled.find((result) => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    const perOutput = settled.map((result) => result.value);
 
     const allCards = [];
     const seen = new Set();
@@ -513,6 +519,7 @@ export async function getCardsForObject({ metadata, objectId, objectType, parts 
           if (!response.ok) {
             const error = new Error(`Failed to fetch cards for ${objectType} ${objectId}. HTTP status: ${response.status}`);
             error.status = response.status;
+            error.retryAfter = response.headers.get('Retry-After');
             throw error;
           }
           const page = await response.json();
@@ -525,6 +532,7 @@ export async function getCardsForObject({ metadata, objectId, objectType, parts 
           if (!response.ok) {
             const error = new Error(`Failed to fetch cards for DataSet ${objectId}. HTTP status: ${response.status}`);
             error.status = response.status;
+            error.retryAfter = response.headers.get('Retry-After');
             throw error;
           }
           const cards = await response.json();
@@ -861,53 +869,19 @@ export async function setCardsLocked({ cardIds, locked, tabId = null }) {
  * @returns {Promise<{errors: Array, failed: number, succeeded: number}>}
  */
 export async function transferCards(cardIds, fromOwnerId, toOwnerId, tabId = null, ownerType = 'USER') {
-  return executeInPage(
-    async (cardIds, fromOwnerId, toOwnerId, ownerType) => {
-      try {
-        // Add new owner
-        const addResponse = await fetch('/api/content/v1/cards/owners/add', {
-          body: JSON.stringify({
-            cardIds,
-            cardOwners: [{ id: toOwnerId, type: ownerType }],
-            note: '',
-            sendEmail: false
-          }),
-          headers: { 'Content-Type': 'application/json' },
-          method: 'POST'
-        });
-        if (!addResponse.ok) {
-          const error = new Error(`HTTP ${addResponse.status}`);
-          error.status = addResponse.status;
-          throw error;
-        }
-
-        // Remove old owner
-        const removeResponse = await fetch('/api/content/v1/cards/owners/remove', {
-          body: JSON.stringify({
-            cardIds,
-            cardOwners: [{ id: fromOwnerId, type: ownerType }]
-          }),
-          headers: { 'Content-Type': 'application/json' },
-          method: 'POST'
-        });
-        if (!removeResponse.ok) {
-          const error = new Error(`HTTP ${removeResponse.status}`);
-          error.status = removeResponse.status;
-          throw error;
-        }
-
-        return { errors: [], failed: 0, succeeded: cardIds.length };
-      } catch (error) {
-        return {
-          errors: cardIds.map((id) => ({ error: error.message, id })),
-          failed: cardIds.length,
-          succeeded: 0
-        };
-      }
-    },
-    [cardIds, fromOwnerId, toOwnerId, ownerType],
+  return swapOwnersInChunks(cardIds, {
+    add: (chunk) => ({
+      body: { cardIds: chunk, cardOwners: [{ id: toOwnerId, type: ownerType }], note: '', sendEmail: false },
+      method: 'POST',
+      url: '/api/content/v1/cards/owners/add'
+    }),
+    remove: (chunk) => ({
+      body: { cardIds: chunk, cardOwners: [{ id: fromOwnerId, type: ownerType }] },
+      method: 'POST',
+      url: '/api/content/v1/cards/owners/remove'
+    }),
     tabId
-  );
+  });
 }
 
 export async function updateCardDefinition({ cardId, definition, tabId = null }) {

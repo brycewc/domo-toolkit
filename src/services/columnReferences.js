@@ -20,6 +20,8 @@
  */
 
 import { executeInPage } from '@/utils/executeInPage';
+import { promisePool } from '@/utils/promisePool';
+import { RETRY_SAFE, withRetry } from '@/utils/retry';
 
 import { getCardDefinition } from './cards';
 import {
@@ -475,6 +477,7 @@ export async function fetchDatasetSchemaColumns(datasetId, tabId) {
       if (!res.ok) {
         const error = new Error(`HTTP ${res.status}`);
         error.status = res.status;
+        error.retryAfter = res.headers.get('Retry-After');
         throw error;
       }
       const data = await res.json();
@@ -502,6 +505,7 @@ export async function fetchDatasetViewDefinition(viewId, tabId) {
       if (!response.ok) {
         const error = new Error(`GET view schema HTTP ${response.status}`);
         error.status = response.status;
+        error.retryAfter = response.headers.get('Retry-After');
         throw error;
       }
       return response.json();
@@ -637,7 +641,7 @@ export async function scanContentForColumns({ cardAlertsByCardId = null, originI
         // An alert's rule references columns by name; on a cross-schema move any
         // name missing from the target dataset makes Domo's create endpoint reject
         // the whole alert. Surface those columns so they join the remap step.
-        definition = await fetchAlertDefinition(item.id, tabId);
+        definition = await readWithRetry(() => fetchAlertDefinition(item.id, tabId));
         used = extractAlertColumnRefs(definition);
       } else if (typeKey === 'apps') {
         // App rows already carry their dataset binding fields, so the column set
@@ -649,7 +653,7 @@ export async function scanContentForColumns({ cardAlertsByCardId = null, originI
         // Drill cards are fetched via their `dr:<drillId>:<rootId>` URN, not
         // the bare numeric id — the kpi/definition endpoint sends `urn` as
         // the body key, and a drill's bare id returns an unrelated payload.
-        definition = await getCardDefinition({ cardId: item.urn || item.id, tabId });
+        definition = await readWithRetry(() => getCardDefinition({ cardId: item.urn || item.id, tabId }));
         used = extractCardColumnRefs(definition);
         for (const alert of cardAlertsByCardId?.get(String(item.id)) || []) {
           for (const column of extractAlertColumnRefs(alert)) used.add(column);
@@ -658,10 +662,10 @@ export async function scanContentForColumns({ cardAlertsByCardId = null, originI
         // The search list lacks the expression; hydrate the full template so
         // we can scan its refs (and the orchestrator reuses this cached
         // template to clone the Beast Mode onto the target).
-        definition = await getFunctionTemplate(item.id, tabId);
+        definition = await readWithRetry(() => getFunctionTemplate(item.id, tabId));
         used = extractBeastModeColumnRefs(definition);
       } else if (typeKey === 'datasets') {
-        definition = await fetchDatasetViewDefinition(item.id, tabId);
+        definition = await readWithRetry(() => fetchDatasetViewDefinition(item.id, tabId));
         // Schema views (views[]) and template views (viewTemplate) store column
         // refs in incompatible shapes, so route by shape. Computed schema-view
         // exprs are flagged for review.
@@ -686,7 +690,7 @@ export async function scanContentForColumns({ cardAlertsByCardId = null, originI
           originScopedColumns = new Set(collectViewColumnRefsForSource(definition, originAliases, originId).keys());
         }
       } else if (typeKey === 'dataflows') {
-        definition = await fetchDataflowDefinition(item.id, tabId);
+        definition = await readWithRetry(() => fetchDataflowDefinition(item.id, tabId));
         // Magic ETL keeps column refs in structured fields (existing walker).
         // Redshift/MySQL bury them in raw SQL, scanned dialect-aware and scoped
         // to the origin alias. Unknown non-Magic engines can't be analyzed at
@@ -746,16 +750,10 @@ export async function scanContentForColumns({ cardAlertsByCardId = null, originI
   // (chrome.scripting.executeScript). Letting 100 of those run at once
   // saturates the messaging bridge and stalls anything else also trying
   // to use it (e.g. the dataset-search typeahead in the same modal).
-  const SCAN_CONCURRENCY = 5;
-  const workers = Array.from({ length: SCAN_CONCURRENCY }, async () => {
-    while (queue.length > 0) {
-      const next = queue.shift();
-      if (!next) return;
-      const [typeKey, item] = next;
-      await fetchAndScan(typeKey, item);
-    }
-  });
-  await Promise.allSettled(workers);
+  await promisePool(
+    queue.map(([typeKey, item]) => () => fetchAndScan(typeKey, item)),
+    { concurrency: 5 }
+  );
 
   // Cross-input collision detection — for each dataflow, find input datasets
   // that AREN'T the migration origin and collect their column names. Surfaces
@@ -803,12 +801,9 @@ async function collectDataflowCollisions({ byItem, originId, selectedDataflows, 
 
   if (otherInputs.size === 0) return collisions;
 
-  // Fetch each other-input schema with bounded concurrency.
-  const queue = [...otherInputs.entries()];
-  const FETCH_CONCURRENCY = 3;
   const fetchOne = async (datasetId) => {
     try {
-      const cols = await fetchDatasetSchemaColumns(datasetId, tabId);
+      const cols = await readWithRetry(() => fetchDatasetSchemaColumns(datasetId, tabId));
       const meta = otherInputs.get(datasetId);
       for (const col of cols) {
         if (!col?.name) continue;
@@ -826,14 +821,10 @@ async function collectDataflowCollisions({ byItem, originId, selectedDataflows, 
       // Schema fetch failed — non-fatal; we just lose this collision check.
     }
   };
-  const workers = Array.from({ length: FETCH_CONCURRENCY }, async () => {
-    while (queue.length > 0) {
-      const next = queue.shift();
-      if (!next) return;
-      await fetchOne(next[0]);
-    }
-  });
-  await Promise.allSettled(workers);
+  await promisePool(
+    [...otherInputs.keys()].map((datasetId) => () => fetchOne(datasetId)),
+    { concurrency: 3 }
+  );
   return collisions;
 }
 
@@ -872,6 +863,7 @@ async function fetchAlertDefinition(alertId, tabId) {
       if (!response.ok) {
         const error = new Error(`GET alert HTTP ${response.status}`);
         error.status = response.status;
+        error.retryAfter = response.headers.get('Retry-After');
         throw error;
       }
       return response.json();
@@ -891,6 +883,7 @@ async function fetchDataflowDefinition(dataflowId, tabId) {
       if (!response.ok) {
         const error = new Error(`GET dataflow HTTP ${response.status}`);
         error.status = response.status;
+        error.retryAfter = response.headers.get('Retry-After');
         throw error;
       }
       return response.json();
@@ -1143,3 +1136,7 @@ function walkViewSourceRefs(node, sourceAliases, sourceId, onRef) {
 }
 
 const VIEW_SOURCE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function readWithRetry(read) {
+  return withRetry(read, { profile: RETRY_SAFE });
+}

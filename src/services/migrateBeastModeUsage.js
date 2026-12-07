@@ -1,4 +1,8 @@
+import { batchWithFallback } from '@/utils/batchWithFallback';
 import { parseBeastModeLinks } from '@/utils/beastModeLinks';
+import { BEAST_MODE_UPDATE_CHUNK_SIZE, MIGRATION_WRITE_CONCURRENCY } from '@/utils/constants';
+import { promisePool } from '@/utils/promisePool';
+import { RETRY_SAFE } from '@/utils/retry';
 
 import { repointNestedBeastModeToColumn } from './columnRewriter';
 import { deleteFunction, getFunctionTemplate, updateDatasetFunctions } from './functions';
@@ -276,24 +280,31 @@ async function repointCards({
         ]
       : undefined;
 
+  const responses = await promisePool(
+    selectedCards.map((card) => async () => {
+      const resp = await swapCardInput({
+        beastModeIdRemap,
+        beastModeNumericRemap: numericRemap || undefined,
+        beastModeToColumn,
+        cardBeastModeResolutions,
+        cardId: card.id,
+        originId: datasetId,
+        tabId,
+        targetId: datasetId,
+        urn: card.urn
+      });
+      reportItems?.(1);
+      return resp;
+    }),
+    { concurrency: MIGRATION_WRITE_CONCURRENCY }
+  );
   const errors = [];
   let succeeded = 0;
-  for (const card of selectedCards) {
-    const resp = await swapCardInput({
-      beastModeIdRemap,
-      beastModeNumericRemap: numericRemap || undefined,
-      beastModeToColumn,
-      cardBeastModeResolutions,
-      cardId: card.id,
-      originId: datasetId,
-      tabId,
-      targetId: datasetId,
-      urn: card.urn
-    });
+  responses.forEach((settled, index) => {
+    const resp = settled.status === 'fulfilled' ? settled.value : { error: settled.reason?.message, success: false };
     if (resp?.success) succeeded++;
-    else errors.push({ error: describeSwapFailure(resp), id: card.id });
-    reportItems?.(1);
-  }
+    else errors.push({ error: describeSwapFailure(resp), id: selectedCards[index].id });
+  });
 
   const result = { attempted, count: selectedCards.length, errors, failed: errors.length, succeeded };
   results.set('cards', result);
@@ -333,13 +344,14 @@ async function repointNestingBeastModes({
         errors.push({ error: `Could not read the formula of "${bm.name || bm.id}"`, id: bm.id });
         continue;
       }
-      entries.push(
-        buildNestingUpdateEntry(template, {
+      entries.push({
+        entry: buildNestingUpdateEntry(template, {
           columnName: target.kind === 'column' ? target.name : null,
           numericRemap,
           originId: origin.id
-        })
-      );
+        }),
+        id: bm.id
+      });
     } catch (err) {
       errors.push({ error: err?.message || String(err), id: bm.id });
     }
@@ -347,20 +359,21 @@ async function repointNestingBeastModes({
 
   let succeeded = 0;
   if (entries.length > 0) {
-    try {
-      await updateDatasetFunctions({ functions: entries, tabId });
-      succeeded = entries.length;
-    } catch (err) {
-      // The bulk update is one call, so a failure fails the whole batch.
-      const error = describeBeastModeUpdateError(err);
-      for (const bm of selectedBeastModes) {
-        if (!errors.some((e) => e.id === bm.id)) errors.push({ error, id: bm.id });
-      }
+    const write = (chunk) => updateDatasetFunctions({ functions: chunk.map((c) => c.entry), tabId });
+    const outcomes = await batchWithFallback(entries, {
+      chunkSize: BEAST_MODE_UPDATE_CHUNK_SIZE,
+      profile: RETRY_SAFE,
+      sendBatch: write,
+      sendOne: (entry) => write([entry])
+    });
+    for (const outcome of outcomes) {
+      if (outcome.ok) succeeded++;
+      else errors.push({ error: describeBeastModeUpdateError(outcome.error), id: outcome.item.id });
     }
   }
 
-  // Reported as one batch: Domo takes the whole set in a single bulk write, so
-  // there is no per-Beast-Mode moment to report.
+  // Reported as one batch: Domo takes the set in bulk writes, so there is no
+  // per-Beast-Mode moment to report.
   reportItems?.(selectedBeastModes.length);
 
   const result = { attempted, count: selectedBeastModes.length, errors, failed: errors.length, succeeded };

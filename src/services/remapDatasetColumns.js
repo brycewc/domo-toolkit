@@ -1,3 +1,8 @@
+import { batchWithFallback } from '@/utils/batchWithFallback';
+import { BEAST_MODE_UPDATE_CHUNK_SIZE, MIGRATION_WRITE_CONCURRENCY } from '@/utils/constants';
+import { promisePool } from '@/utils/promisePool';
+import { RETRY_SAFE } from '@/utils/retry';
+
 import { makeItemKey } from './columnReferences';
 import { hasEffectiveMapping, rewriteBeastModeColumns } from './columnRewriter';
 import { getFunctionTemplate, updateDatasetFunctions } from './functions';
@@ -62,26 +67,48 @@ export async function remapDatasetColumns({
     tabId
   });
 
-  // Phase 2: cards / datasets / dataflows, in parallel.
-  await Promise.allSettled(
-    REMAP_TYPES.map(async (typeKey) => {
-      const items = selectedItems?.[typeKey] || [];
-      const attempted = items.map((i) => ({ id: i.id, name: i.name || String(i.id) }));
+  // Phase 2: cards / datasets / dataflows / apps, every item of every type through one pool.
+  const typeRuns = [];
+  for (const typeKey of REMAP_TYPES) {
+    const items = selectedItems?.[typeKey] || [];
+    if (items.length === 0) {
+      const result = { attempted: [], count: 0, errors: [], failed: 0, manualReview: [], succeeded: 0 };
+      results.set(typeKey, result);
+      onProgress?.({ count: 0, result, status: 'done', typeKey });
+      continue;
+    }
+    onProgress?.({ count: items.length, status: 'transferring', typeKey });
+    typeRuns.push({ items, remaining: items.length, responses: new Array(items.length), typeKey });
+  }
 
-      if (items.length === 0) {
-        const result = { attempted: [], count: 0, errors: [], failed: 0, manualReview: [], succeeded: 0 };
-        results.set(typeKey, result);
-        onProgress?.({ count: 0, result, status: 'done', typeKey });
-        return;
+  const finishType = ({ items, responses, typeKey }) => {
+    const errors = [];
+    const manualReview = [];
+    let succeeded = 0;
+    items.forEach((item, index) => {
+      const resp = responses[index];
+      if (resp?.success) {
+        succeeded++;
+        // SQL dataflow statements we couldn't safely rewrite (origin SELECT *,
+        // etc.). The references the rewriter understood were renamed; the user
+        // must fix the flagged statements by hand.
+        if (Array.isArray(resp.unhandled) && resp.unhandled.length > 0) {
+          manualReview.push({ id: item.id, name: item.name || String(item.id) });
+        }
+      } else {
+        errors.push({ error: describeSwapFailure(resp), id: item.id });
       }
+    });
+    const attempted = items.map((i) => ({ id: i.id, name: i.name || String(i.id) }));
+    const result = { attempted, count: items.length, errors, failed: errors.length, manualReview, succeeded };
+    results.set(typeKey, result);
+    onProgress?.({ count: items.length, result, status: 'done', typeKey });
+  };
 
-      onProgress?.({ count: items.length, status: 'transferring', typeKey });
-
-      const errors = [];
-      const manualReview = [];
-      let succeeded = 0;
-      for (const item of items) {
-        const resp = await dispatchRemap(typeKey, item, {
+  await promisePool(
+    typeRuns.flatMap((run) =>
+      run.items.map((item, index) => async () => {
+        run.responses[index] = await dispatchRemap(run.typeKey, item, {
           columnMap,
           datasetId,
           datasetName,
@@ -90,23 +117,11 @@ export async function remapDatasetColumns({
           tabId,
           targetColumnTypes
         }).catch((err) => ({ error: err?.message || String(err), success: false }));
-        if (resp?.success) {
-          succeeded++;
-          // SQL dataflow statements we couldn't safely rewrite (origin SELECT *,
-          // etc.). The references the rewriter understood were renamed; the user
-          // must fix the flagged statements by hand.
-          if (Array.isArray(resp.unhandled) && resp.unhandled.length > 0) {
-            manualReview.push({ id: item.id, name: item.name || String(item.id) });
-          }
-        } else {
-          errors.push({ error: describeSwapFailure(resp), id: item.id });
-        }
-      }
-
-      const result = { attempted, count: items.length, errors, failed: errors.length, manualReview, succeeded };
-      results.set(typeKey, result);
-      onProgress?.({ count: items.length, result, status: 'done', typeKey });
-    })
+        run.remaining--;
+        if (run.remaining === 0) finishType(run);
+      })
+    ),
+    { concurrency: MIGRATION_WRITE_CONCURRENCY }
   );
 
   return results;
@@ -236,7 +251,7 @@ async function remapBeastModes({ columnMap, definitionsByItemKey, onProgress, re
           errors.push({ error: `Could not read the definition of "${bm.name || bm.id}"`, id: bm.id });
           continue;
         }
-        entries.push(buildBeastModeUpdateEntry(rewriteBeastModeColumns(template, columnMap)));
+        entries.push({ entry: buildBeastModeUpdateEntry(rewriteBeastModeColumns(template, columnMap)), id: bm.id });
       } catch (err) {
         errors.push({ error: err?.message || String(err), id: bm.id });
       }
@@ -245,14 +260,16 @@ async function remapBeastModes({ columnMap, definitionsByItemKey, onProgress, re
 
   let succeeded = 0;
   if (entries.length > 0) {
-    try {
-      await updateDatasetFunctions({ functions: entries, tabId });
-      succeeded = entries.length;
-    } catch (err) {
-      // The bulk update is one call, so a failure fails the whole batch.
-      for (const bm of selectedBeastModes) {
-        if (!errors.some((e) => e.id === bm.id)) errors.push({ error: err?.message || String(err), id: bm.id });
-      }
+    const write = (chunk) => updateDatasetFunctions({ functions: chunk.map((c) => c.entry), tabId });
+    const outcomes = await batchWithFallback(entries, {
+      chunkSize: BEAST_MODE_UPDATE_CHUNK_SIZE,
+      profile: RETRY_SAFE,
+      sendBatch: write,
+      sendOne: (entry) => write([entry])
+    });
+    for (const outcome of outcomes) {
+      if (outcome.ok) succeeded++;
+      else errors.push({ error: outcome.error?.message || String(outcome.error), id: outcome.item.id });
     }
   }
 

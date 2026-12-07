@@ -1,6 +1,8 @@
 import { getObjectType } from '@/models/DomoObjectType';
+import { batchWithFallback, summarizeOutcomes } from '@/utils/batchWithFallback';
 import { DEPENDENCY_FETCH_CONCURRENCY } from '@/utils/constants';
 import { executeInPage } from '@/utils/executeInPage';
+import { RETRY_SAFE } from '@/utils/retry';
 
 import { getJupyterWorkspaceDatasets } from './jupyterWorkspaces';
 import { getUserName } from './users';
@@ -1190,57 +1192,53 @@ export async function transferDatasets(datasetIds, fromOwnerId, toOwnerId, tabId
   // the transfer: on failure we proceed untagged rather than aborting ownership.
   // A group source has no getUserName equivalent, so it transfers untagged.
   const fromUserName = ownerType === 'GROUP' ? null : await getUserName(fromOwnerId, tabId).catch(() => null);
-  return executeInPage(
-    async (datasetIds, toOwnerId, fromUserName, ownerType) => {
-      const errors = [];
-      let succeeded = 0;
-      const batchSize = 50;
-
-      for (let i = 0; i < datasetIds.length; i += batchSize) {
-        const chunk = datasetIds.slice(i, i + batchSize);
-        try {
-          const response = await fetch('/api/data/v1/ui/bulk/reassign', {
-            body: JSON.stringify({
-              ids: chunk,
-              type: 'DATA_SOURCE',
-              ...(ownerType === 'GROUP' ? { groupId: toOwnerId } : { userId: toOwnerId })
-            }),
-            headers: { 'Content-Type': 'application/json' },
-            method: 'POST'
-          });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-          // Tag each reassigned dataset with its previous owner so the new owner
-          // can see where it came from. Best-effort: ownership has already moved,
-          // so a failed tag call must not flip the batch to failed (which would
-          // wrongly report a successful transfer as failed and invite a retry).
-          if (fromUserName) {
-            try {
-              const tagResponse = await fetch('/api/data/v1/ui/bulk/tag', {
-                body: JSON.stringify({
-                  bulkItems: { ids: chunk, type: 'DATA_SOURCE' },
-                  tags: [`From ${fromUserName}`]
-                }),
-                headers: { 'Content-Type': 'application/json' },
-                method: 'POST'
-              });
-              if (!tagResponse.ok) throw new Error(`HTTP ${tagResponse.status}`);
-            } catch {
-              // Best-effort tagging; the ownership transfer already succeeded.
-            }
-          }
-
-          succeeded += chunk.length;
-        } catch (error) {
-          chunk.forEach((id) => errors.push({ error: error.message, id }));
+  const send = (chunk) =>
+    executeInPage(
+      async (ids, toOwnerId, fromUserName, ownerType) => {
+        const response = await fetch('/api/data/v1/ui/bulk/reassign', {
+          body: JSON.stringify({
+            ids,
+            type: 'DATA_SOURCE',
+            ...(ownerType === 'GROUP' ? { groupId: toOwnerId } : { userId: toOwnerId })
+          }),
+          headers: { 'Content-Type': 'application/json' },
+          method: 'POST'
+        });
+        if (!response.ok) {
+          const error = new Error(`HTTP ${response.status}`);
+          error.status = response.status;
+          error.retryAfter = response.headers.get('Retry-After');
+          throw error;
         }
-      }
 
-      return { errors, failed: errors.length, succeeded };
-    },
-    [datasetIds, toOwnerId, fromUserName, ownerType],
-    tabId
-  );
+        // Tag each reassigned dataset with its previous owner. Best-effort: ownership
+        // has already moved, so a failed tag must not report the transfer as failed.
+        if (fromUserName) {
+          try {
+            await fetch('/api/data/v1/ui/bulk/tag', {
+              body: JSON.stringify({
+                bulkItems: { ids, type: 'DATA_SOURCE' },
+                tags: [`From ${fromUserName}`]
+              }),
+              headers: { 'Content-Type': 'application/json' },
+              method: 'POST'
+            });
+          } catch {
+            // Best-effort tagging; the ownership transfer already succeeded.
+          }
+        }
+      },
+      [chunk, toOwnerId, fromUserName, ownerType],
+      tabId
+    );
+
+  const outcomes = await batchWithFallback(datasetIds, {
+    chunkSize: 50,
+    profile: RETRY_SAFE,
+    sendBatch: send,
+    sendOne: (id) => send([id])
+  });
+  return summarizeOutcomes(outcomes);
 }
 
 export async function updateDatasetProperties(datasetId, updates) {

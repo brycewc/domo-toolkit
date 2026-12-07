@@ -1,3 +1,5 @@
+import { promisePool } from '@/utils/promisePool';
+
 import { getOwnedAccounts, transferAccounts } from './accounts';
 import { getOwnedAiModels, transferAiModels } from './aiModels';
 import { getOwnedAiProjects, transferAiProjects } from './aiProjects';
@@ -381,7 +383,7 @@ export function flattenOwned(typeKey, owned) {
 
 /**
  * Transfer all ownership from one user to another for selected types.
- * Runs each enabled type in parallel via Promise.allSettled.
+ * Runs up to four enabled types at once.
  *
  * @param {Object} params
  * @param {Set<string>} params.enabledTypes - Set of type keys to transfer
@@ -419,7 +421,7 @@ export async function transferAllOwnership({
 }) {
   const results = new Map();
 
-  const transferPromises = TRANSFER_TYPES.filter((type) => enabledTypes.has(type.key)).map(async (type) => {
+  const transferTasks = TRANSFER_TYPES.filter((type) => enabledTypes.has(type.key)).map((type) => async () => {
     // Hoisted so the catch block can still emit a meaningful `attempted` list
     // when Phase 2 fails after Phase 1 succeeded.
     let owned;
@@ -531,7 +533,7 @@ export async function transferAllOwnership({
     }
   });
 
-  await Promise.allSettled(transferPromises);
+  await promisePool(transferTasks, { concurrency: TRANSFER_TYPE_CONCURRENCY });
 
   return results;
 }
@@ -566,3 +568,5 @@ function filterOwnedToSelection(typeKey, owned, selectedIds) {
   // entirely (count 0) with no transfer request ever sent.
   return owned.filter((o) => selectedIds.has(String(o.id)));
 }
+
+const TRANSFER_TYPE_CONCURRENCY = 4;

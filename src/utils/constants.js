@@ -163,6 +163,8 @@ export const SECTION_TITLES = {
   '/workspaces': 'Workspaces'
 };
 
+export const BEAST_MODE_UPDATE_CHUNK_SIZE = 50;
+
 // Domo's impact and lineage endpoints can take ten seconds each on a large
 // instance, so per-dataset dependency lookups run together rather than one at a
 // time; the cap keeps a wide list from firing every request at once.
@@ -177,6 +179,9 @@ export const HOLD_DURATION_SHORT = 2500;
 
 // Lists here run to thousands of rows, and a tab per row locks up the browser.
 export const MAX_OPEN_ALL_TABS = 50;
+
+// Writes in flight at once across every type in a migrate or remap run.
+export const MIGRATION_WRITE_CONCURRENCY = 4;
 
 // Domo's share endpoints take a list of resources, so a bulk share goes out in
 // chunks rather than one request per object. Caps how many ride along per call.

@@ -2,9 +2,10 @@ import { DomoObject } from '@/models/DomoObject';
 import { getObjectType } from '@/models/DomoObjectType';
 import { DRILL_ONLY_NOTE, groupBeastModeUsageByCard } from '@/utils/beastModeLinks';
 import { ACTIVE_CHIP, INACTIVE_CHIP } from '@/utils/codeEngineUsage';
-import { DEPENDENCY_FETCH_CONCURRENCY } from '@/utils/constants';
 import { isTransformDataset } from '@/utils/datasetTypes';
 import { formatTimestamp } from '@/utils/general';
+import { promisePool } from '@/utils/promisePool';
+import { RETRY_SAFE, withRetry } from '@/utils/retry';
 import { compareSemver } from '@/utils/semver';
 import { collectDefinitionReferences } from '@/utils/workflowReferences';
 
@@ -663,17 +664,14 @@ function normalizeDependencyResult(fetched) {
  * @returns {Promise<Array<Object|null>>}
  */
 async function readWorkflowVersionDefinitions({ modelId, tabId, versions }) {
-  const definitions = new Array(versions.length);
-  let next = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(DEPENDENCY_FETCH_CONCURRENCY, versions.length) }, async () => {
-      while (next < versions.length) {
-        const index = next++;
-        definitions[index] = await getVersionDefinition(modelId, versions[index].version, tabId).catch(() => null);
-      }
-    })
+  const settled = await promisePool(
+    versions.map(
+      ({ version }) =>
+        () =>
+          withRetry(() => getVersionDefinition(modelId, version, tabId), { profile: RETRY_SAFE })
+    )
   );
-  return definitions;
+  return settled.map((result) => (result.status === 'fulfilled' ? result.value : null));
 }
 
 function scheduledReportResource(details, containerView) {

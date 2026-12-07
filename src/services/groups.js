@@ -1,24 +1,17 @@
+import { batchWithFallback, summarizeOutcomes } from '@/utils/batchWithFallback';
 import { executeInPage } from '@/utils/executeInPage';
+import { requestInPage } from '@/utils/requestInPage';
+import { RETRY_SAFE } from '@/utils/retry';
 
 /**
  * Add users to groups in a single call.
  * @param {Array<{groupId: number|string, addMembers: Array<{type: string, id: string}>}>} accessPayload
  * @param {number|null} tabId
- * @returns {Promise<boolean>} true on success
+ * @returns {Promise<true>} Throws on failure, with the response's `status` and `retryAfter`.
  */
 export async function addUsersToGroups(accessPayload, tabId = null) {
-  return executeInPage(
-    async (payload) => {
-      const response = await fetch('/api/content/v2/groups/access', {
-        body: JSON.stringify(payload),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'PUT'
-      });
-      return response.ok;
-    },
-    [accessPayload],
-    tabId
-  );
+  await requestInPage('/api/content/v2/groups/access', { body: accessPayload, method: 'PUT' }, tabId);
+  return true;
 }
 
 export async function fetchGroupDisplayNames(groupIds, tabId = null) {
@@ -140,35 +133,24 @@ export async function searchGroups(text, tabId = null, offset = 0) {
  * @returns {Promise<{errors: Array, failed: number, succeeded: number}>}
  */
 export async function transferGroups(groupIds, fromOwnerId, toOwnerId, tabId = null, ownerType = 'USER') {
-  return executeInPage(
-    async (groupIds, fromOwnerId, toOwnerId, ownerType) => {
-      try {
-        const body = groupIds.map((id) => ({
+  const send = (chunk) =>
+    requestInPage(
+      '/api/content/v2/groups/access',
+      {
+        body: chunk.map((id) => ({
           addOwners: [{ id: toOwnerId, type: ownerType }],
           groupId: id,
           removeOwners: [{ id: fromOwnerId, type: ownerType }]
-        }));
-
-        const response = await fetch('/api/content/v2/groups/access', {
-          body: JSON.stringify(body),
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!response.ok) {
-          const error = new Error(`HTTP ${response.status}`);
-          error.status = response.status;
-          throw error;
-        }
-        return { errors: [], failed: 0, succeeded: groupIds.length };
-      } catch (error) {
-        return {
-          errors: groupIds.map((id) => ({ error: error.message, id })),
-          failed: groupIds.length,
-          succeeded: 0
-        };
-      }
-    },
-    [groupIds, fromOwnerId, toOwnerId, ownerType],
-    tabId
-  );
+        })),
+        method: 'PUT'
+      },
+      tabId
+    );
+  const outcomes = await batchWithFallback(groupIds, {
+    chunkSize: 100,
+    profile: RETRY_SAFE,
+    sendBatch: send,
+    sendOne: (id) => send([id])
+  });
+  return summarizeOutcomes(outcomes);
 }

@@ -1,5 +1,8 @@
 import { DEPENDENCY_FETCH_CONCURRENCY } from '@/utils/constants';
 import { executeInPage } from '@/utils/executeInPage';
+import { swapOwnersInChunks } from '@/utils/ownerSwap';
+import { requestInPage } from '@/utils/requestInPage';
+import { RETRY_SAFE, withRetry } from '@/utils/retry';
 import { storeSidepanelData } from '@/utils/sidepanel';
 
 import { getCardsForObject } from './cards';
@@ -612,7 +615,7 @@ export async function getSubpageIds({ pageId, tabId = null }) {
   );
 }
 
-// A failed grant fails every page in the batch; a failed visibility PUT only its own.
+// A failed grant throws for the whole batch; a failed visibility PUT fails only its own page.
 /** @returns {Promise<{failures: Array<{error: string, id: number}>}>} */
 export async function sharePages({ pageIds, tabId, userId }) {
   const validPageIds = pageIds.filter((id) => id >= 0);
@@ -620,34 +623,21 @@ export async function sharePages({ pageIds, tabId, userId }) {
     throw new Error('No valid pages to share (all page IDs are negative)');
   }
 
-  const result = await executeInPage(
-    async (pageIds, userId, concurrency) => {
-      // Build request body
-      const body = {
-        recipients: [
-          {
-            id: userId,
-            type: 'user'
-          }
-        ],
-        resources: pageIds.map((id) => ({ id, type: 'page' }))
-      };
-
-      // Grant access to the pages
-      const response = await fetch('/api/content/v1/share?sendEmail=false', {
-        body: JSON.stringify(body),
-        headers: {
-          'Accept': 'application/json',
-          'Content-Type': 'application/json'
+  await withRetry(
+    () =>
+      requestInPage(
+        '/api/content/v1/share?sendEmail=false',
+        {
+          body: { recipients: [{ id: userId, type: 'user' }], resources: validPageIds.map((id) => ({ id, type: 'page' })) },
+          method: 'POST'
         },
-        method: 'POST'
-      });
+        tabId
+      ),
+    { profile: RETRY_SAFE }
+  );
 
-      if (!response.ok) {
-        const error = `Failed to share pages (HTTP ${response.status})`;
-        return { failures: pageIds.map((id) => ({ error, id })) };
-      }
-
+  const result = await executeInPage(
+    async (pageIds, concurrency) => {
       // Sharing only grants access; the page stays hidden from the recipient's
       // navigation until it is explicitly marked visible. There is no bulk
       // form of this, so the PUTs run through a small pool: a batch can carry
@@ -675,7 +665,7 @@ export async function sharePages({ pageIds, tabId, userId }) {
 
       return { failures };
     },
-    [validPageIds, userId, DEPENDENCY_FETCH_CONCURRENCY],
+    [validPageIds, DEPENDENCY_FETCH_CONCURRENCY],
     tabId
   );
   if (!result) throw new Error('Failed to share pages');
@@ -692,51 +682,19 @@ export async function sharePages({ pageIds, tabId, userId }) {
  * @returns {Promise<{errors: Array, failed: number, succeeded: number}>}
  */
 export async function transferPages(pageIds, fromOwnerId, toOwnerId, tabId = null, ownerType = 'USER') {
-  return executeInPage(
-    async (pageIds, fromOwnerId, toOwnerId, ownerType) => {
-      try {
-        // Add new owner
-        const addResponse = await fetch('/api/content/v1/pages/bulk/owners', {
-          body: JSON.stringify({
-            owners: [{ id: toOwnerId, type: ownerType }],
-            pageIds
-          }),
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!addResponse.ok) {
-          const error = new Error(`HTTP ${addResponse.status}`);
-          error.status = addResponse.status;
-          throw error;
-        }
-
-        // Remove old owner
-        const removeResponse = await fetch('/api/content/v1/pages/bulk/owners/remove', {
-          body: JSON.stringify({
-            owners: [{ id: parseInt(fromOwnerId), type: ownerType }],
-            pageIds
-          }),
-          headers: { 'Content-Type': 'application/json' },
-          method: 'POST'
-        });
-        if (!removeResponse.ok) {
-          const error = new Error(`HTTP ${removeResponse.status}`);
-          error.status = removeResponse.status;
-          throw error;
-        }
-
-        return { errors: [], failed: 0, succeeded: pageIds.length };
-      } catch (error) {
-        return {
-          errors: pageIds.map((id) => ({ error: error.message, id })),
-          failed: pageIds.length,
-          succeeded: 0
-        };
-      }
-    },
-    [pageIds, fromOwnerId, toOwnerId, ownerType],
+  return swapOwnersInChunks(pageIds, {
+    add: (chunk) => ({
+      body: { owners: [{ id: toOwnerId, type: ownerType }], pageIds: chunk },
+      method: 'PUT',
+      url: '/api/content/v1/pages/bulk/owners'
+    }),
+    remove: (chunk) => ({
+      body: { owners: [{ id: parseInt(fromOwnerId), type: ownerType }], pageIds: chunk },
+      method: 'POST',
+      url: '/api/content/v1/pages/bulk/owners/remove'
+    }),
     tabId
-  );
+  });
 }
 
 /**

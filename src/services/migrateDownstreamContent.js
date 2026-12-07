@@ -6,8 +6,12 @@
  * formattedExpression rewrites in dataset-view definitions.
  */
 
+import { batchWithFallback, isDefiniteClientError } from '@/utils/batchWithFallback';
 import { indexColumnNames, resolveColumnName } from '@/utils/columnOrphans';
+import { BEAST_MODE_UPDATE_CHUNK_SIZE, MIGRATION_WRITE_CONCURRENCY } from '@/utils/constants';
 import { executeInPage } from '@/utils/executeInPage';
+import { promisePool } from '@/utils/promisePool';
+import { getResultFailure, RETRY_REJECTED, RETRY_SAFE, withRetry } from '@/utils/retry';
 
 import { getCardAlerts, moveAlertToTarget, repointCardAlert } from './alerts';
 import { getCardDefinition } from './cards';
@@ -523,7 +527,8 @@ export async function swapCardInput({
   }
   try {
     const fetchUrn = urn || cardId;
-    const fetched = cachedDefinition || (await getCardDefinition({ cardId: fetchUrn, tabId }));
+    const fetched =
+      cachedDefinition || (await withRetry(() => getCardDefinition({ cardId: fetchUrn, tabId }), { profile: RETRY_SAFE }));
     // Every remap below works on legacyIds, so the names go out to ids here and come back after.
     const definition = withConditionalFormatColumns(fetched, beastModeIdsByName(fetched));
     let rewritten = hasEffectiveMapping(columnMap)
@@ -853,39 +858,49 @@ function dropRedundantDataflowTrigger(triggerSettings, originId, targetId) {
 }
 
 async function fetchDataflowDefinitionInPage(dataflowId, tabId) {
-  return executeInPage(
-    async (dataflowId) => {
-      const response = await fetch(
-        `/api/dataprocessing/v2/dataflows/${dataflowId}?hydrationState=VISUALIZATION&validationType=SAVE`,
-        { credentials: 'include' }
-      );
-      if (!response.ok) {
-        const error = new Error(`GET dataflow HTTP ${response.status}`);
-        error.status = response.status;
-        throw error;
-      }
-      return response.json();
-    },
-    [dataflowId],
-    tabId
+  return withRetry(
+    () =>
+      executeInPage(
+        async (dataflowId) => {
+          const response = await fetch(
+            `/api/dataprocessing/v2/dataflows/${dataflowId}?hydrationState=VISUALIZATION&validationType=SAVE`,
+            { credentials: 'include' }
+          );
+          if (!response.ok) {
+            const error = new Error(`GET dataflow HTTP ${response.status}`);
+            error.status = response.status;
+            error.retryAfter = response.headers.get('Retry-After');
+            throw error;
+          }
+          return response.json();
+        },
+        [dataflowId],
+        tabId
+      ),
+    { profile: RETRY_SAFE }
   );
 }
 
 async function fetchDatasetViewDefinitionInPage(viewId, tabId) {
-  return executeInPage(
-    async (viewId) => {
-      const response = await fetch(`/api/query/v1/datasources/${viewId}/schema/indexed`, {
-        credentials: 'include'
-      });
-      if (!response.ok) {
-        const error = new Error(`GET view schema HTTP ${response.status}`);
-        error.status = response.status;
-        throw error;
-      }
-      return response.json();
-    },
-    [viewId],
-    tabId
+  return withRetry(
+    () =>
+      executeInPage(
+        async (viewId) => {
+          const response = await fetch(`/api/query/v1/datasources/${viewId}/schema/indexed`, {
+            credentials: 'include'
+          });
+          if (!response.ok) {
+            const error = new Error(`GET view schema HTTP ${response.status}`);
+            error.status = response.status;
+            error.retryAfter = response.headers.get('Retry-After');
+            throw error;
+          }
+          return response.json();
+        },
+        [viewId],
+        tabId
+      ),
+    { profile: RETRY_SAFE }
   );
 }
 
@@ -982,364 +997,403 @@ async function putCardForMigration(cardId, definition, tabId, { isDrill = false,
   // PUTing to the bare numeric id returns "Unable to find card id in urn".
   const pathSegment = isDrill && urn ? urn : String(cardId);
 
-  return executeInPage(
-    async (pathSegment, definition) => {
-      try {
-        const response = await fetch(`/api/content/v3/cards/kpi/${pathSegment}`, {
-          body: JSON.stringify(definition),
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!response.ok) {
-          let bodyText = '';
+  return withRetry(
+    () =>
+      executeInPage(
+        async (pathSegment, definition) => {
           try {
-            bodyText = await response.text();
-          } catch {
-            // body unreadable — fall through with empty
+            const response = await fetch(`/api/content/v3/cards/kpi/${pathSegment}`, {
+              body: JSON.stringify(definition),
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              method: 'PUT'
+            });
+            if (!response.ok) {
+              let bodyText = '';
+              try {
+                bodyText = await response.text();
+              } catch {
+                // body unreadable — fall through with empty
+              }
+              return {
+                error: `PUT card HTTP ${response.status}: ${bodyText}`.trim(),
+                retryAfter: response.headers.get('Retry-After'),
+                status: response.status,
+                success: false
+              };
+            }
+            return { success: true };
+          } catch (err) {
+            return { error: err?.message || String(err), name: err?.name, success: false };
           }
-          return {
-            error: `PUT card HTTP ${response.status}: ${bodyText}`.trim(),
-            success: false
-          };
-        }
-        return { success: true };
-      } catch (err) {
-        return { error: err?.message || String(err), success: false };
-      }
-    },
-    [pathSegment, definition],
-    tabId
+        },
+        [pathSegment, definition],
+        tabId
+      ),
+    { getFailure: getResultFailure, profile: RETRY_SAFE }
   );
 }
 
 async function putDataflowInPage(dataflowId, definition, originId, targetId, tabId) {
-  return executeInPage(
-    async (dataflowId, definition, originId, targetId) => {
-      try {
-        const updated = JSON.parse(JSON.stringify(definition).replaceAll(originId, targetId));
-        const putResponse = await fetch(`/api/dataprocessing/v1/dataflows/${dataflowId}`, {
-          body: JSON.stringify(updated),
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!putResponse.ok) {
-          const text = await putResponse.text().catch(() => '');
-          // Backstop for a duplicate input the pre-flight check missed (a detail
-          // fetch that failed, or an input added in Domo since discovery).
-          if (text.includes('same input data set twice')) {
-            return {
-              error:
-                'This dataflow already reads the target dataset, so repointing it would list that dataset as an input twice.',
-              success: false
-            };
+  return withRetry(
+    () =>
+      executeInPage(
+        async (dataflowId, definition, originId, targetId) => {
+          try {
+            const updated = JSON.parse(JSON.stringify(definition).replaceAll(originId, targetId));
+            const putResponse = await fetch(`/api/dataprocessing/v1/dataflows/${dataflowId}`, {
+              body: JSON.stringify(updated),
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              method: 'PUT'
+            });
+            if (!putResponse.ok) {
+              const text = await putResponse.text().catch(() => '');
+              // Backstop for a duplicate input the pre-flight check missed (a detail
+              // fetch that failed, or an input added in Domo since discovery).
+              if (text.includes('same input data set twice')) {
+                return {
+                  error:
+                    'This dataflow already reads the target dataset, so repointing it would list that dataset as an input twice.',
+                  success: false
+                };
+              }
+              return {
+                error: `PUT dataflow HTTP ${putResponse.status}: ${text}`.trim(),
+                retryAfter: putResponse.headers.get('Retry-After'),
+                status: putResponse.status,
+                success: false
+              };
+            }
+            return { success: true };
+          } catch (err) {
+            return { error: err?.message || String(err), name: err?.name, success: false };
           }
-          return {
-            error: `PUT dataflow HTTP ${putResponse.status}: ${text}`.trim(),
-            success: false
-          };
-        }
-        return { success: true };
-      } catch (err) {
-        return { error: err?.message || String(err), success: false };
-      }
-    },
-    [dataflowId, definition, originId, targetId],
-    tabId
+        },
+        [dataflowId, definition, originId, targetId],
+        tabId
+      ),
+    { getFailure: getResultFailure, profile: RETRY_REJECTED }
   );
 }
 
 async function putDatasetViewInPage(viewId, viewDefinition, originId, targetId, targetColumnTypes, tabId) {
-  return executeInPage(
-    async (viewId, viewDefinition, originId, targetId, targetColumnTypes) => {
-      try {
-        const cleanId = (id) => (!id ? id : id.replace(/`/g, ''));
-        const quoteId = (id) => `\`${cleanId(id)}\``;
+  return withRetry(
+    () =>
+      executeInPage(
+        async (viewId, viewDefinition, originId, targetId, targetColumnTypes) => {
+          try {
+            const cleanId = (id) => (!id ? id : id.replace(/`/g, ''));
+            const quoteId = (id) => `\`${cleanId(id)}\``;
 
-        const swapDatasetRecursive = (node, oldId, newId) => {
-          if (!node) return;
-          const oldClean = cleanId(oldId);
-          const newQuoted = quoteId(newId);
-          if (node.fromItem && node.fromItem.name) {
-            if (cleanId(node.fromItem.name) === oldClean) node.fromItem.name = newQuoted;
-          }
-          if (node.joins && Array.isArray(node.joins)) {
-            node.joins.forEach((join) => {
-              if (join?.rightItem?.name && cleanId(join.rightItem.name) === oldClean) {
-                join.rightItem.name = newQuoted;
+            const swapDatasetRecursive = (node, oldId, newId) => {
+              if (!node) return;
+              const oldClean = cleanId(oldId);
+              const newQuoted = quoteId(newId);
+              if (node.fromItem && node.fromItem.name) {
+                if (cleanId(node.fromItem.name) === oldClean) node.fromItem.name = newQuoted;
               }
-            });
-          }
-          if (node.setOperationList && Array.isArray(node.setOperationList)) {
-            node.setOperationList.forEach((operation) => {
-              if (operation?.selectBody) {
-                swapDatasetRecursive(operation.selectBody, oldId, newId);
+              if (node.joins && Array.isArray(node.joins)) {
+                node.joins.forEach((join) => {
+                  if (join?.rightItem?.name && cleanId(join.rightItem.name) === oldClean) {
+                    join.rightItem.name = newQuoted;
+                  }
+                });
               }
-            });
-          }
-        };
-
-        const updateColumnReferences = (schema, oldId, newId) => {
-          if (!schema?.tables) return;
-          schema.tables.forEach((table) => {
-            if (!table.columns) return;
-            table.columns.forEach((col) => {
-              if (col.referenceDataSourceId === oldId) col.referenceDataSourceId = newId;
-            });
-          });
-        };
-
-        const updateMappingExpressions = (viewTemplate, oldId, newId) => {
-          if (!viewTemplate?.fromItemInfo) return;
-          const oldStr = cleanId(oldId);
-          const newStr = cleanId(newId);
-          const replaceId = (value) => (typeof value !== 'string' ? value : value.replaceAll(oldStr, newStr));
-          Object.values(viewTemplate.fromItemInfo).forEach((section) => {
-            if (!section?.columnInfo) return;
-            Object.values(section.columnInfo).forEach((col) => {
-              if (col.formattedExpression) col.formattedExpression = replaceId(col.formattedExpression);
-            });
-          });
-        };
-
-        // The id sweep repoints the input but leaves the available-column palette
-        // (fromItemInfo.columnInfo) listing the ORIGIN's columns under the target's
-        // id, so it shows columns the target doesn't have and omits ones it does.
-        // Rebuild the target-input passthrough entries from the target's real
-        // schema: drop every entry that is a bare `targetId`.`col` ref and re-add
-        // one per target column. Computed expressions and other inputs' refs (e.g.
-        // a join's base alias) aren't bare target refs, so they're left untouched.
-        // Skipped when the target schema isn't known (compatible-schema migrations
-        // don't fetch it, and their swept palette has no dangling columns anyway).
-        const regenerateTargetPalette = (viewTemplate, newId, columnTypes) => {
-          if (!viewTemplate?.fromItemInfo || !columnTypes || Object.keys(columnTypes).length === 0) return;
-          const idClean = cleanId(newId);
-          const escaped = idClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const bareTargetRef = new RegExp('^`' + escaped + '`\\.`[^`]+`$');
-          Object.values(viewTemplate.fromItemInfo).forEach((section) => {
-            if (!section?.columnInfo) return;
-            const kept = {};
-            for (const [key, entry] of Object.entries(section.columnInfo)) {
-              const fe = entry?.formattedExpression;
-              if (typeof fe === 'string' && bareTargetRef.test(fe)) continue; // drop stale target passthrough
-              kept[key] = entry;
-            }
-            const usedKeys = new Set(Object.keys(kept));
-            const rebuilt = { ...kept };
-            for (const [colName, type] of Object.entries(columnTypes)) {
-              let key = colName;
-              let n = 1;
-              while (usedKeys.has(key)) key = `${colName} ${n++}`;
-              usedKeys.add(key);
-              rebuilt[key] = { aggregated: false, formattedExpression: `\`${idClean}\`.\`${colName}\``, type };
-            }
-            section.columnInfo = rebuilt;
-          });
-        };
-
-        // Make a multi-input (UNION/JOIN) view's projection step round-trippable.
-        // A view with a calculated column compiles into a logical projection step
-        // (`viewTemplate.fromItemInfo.<step>`, where <step> is the synthetic table
-        // the outer SELECT reads from, e.g. `mapping`). In the `/schema/indexed`
-        // form that step is internally inconsistent as a SAVE payload: it declares
-        // palette columns as refs to raw union-INPUT datasets (which live inside the
-        // sub-select and aren't reachable at the projection level), omits pure
-        // passthrough columns, and is keyed/expressed without table context so the
-        // column rewriter mis-remaps it on a schema change. Saving it yields an
-        // unqueryable view ("Invalid alias: `mapping`" / "Invalid column(s)
-        // referenced"). Rebuild the step instead from `schema.select` — the
-        // top-level resolved query, the one representation that carries table
-        // context and is therefore remapped correctly by the rewriter + id sweep
-        // above. Each output column maps to its real source ref (`base`/joined
-        // table), and calculated columns are reconstructed from their expression
-        // tree with source column refs resolved back to sibling output names. A
-        // no-op for views without this projection shape (single-input views, etc.).
-        const exprToString = (node, srcToOut) => {
-          if (!node || typeof node !== 'object') return null;
-          const ops = { ADDITION: '+', DIVISION: '/', MODULO: '%', MULTIPLICATION: '*', SUBTRACTION: '-' };
-          switch (node['@type']) {
-            case 'CAST':
-              return exprToString(node.leftExpression, srcToOut);
-            case 'COLUMN': {
-              const t = cleanId(node.table?.name);
-              const c = cleanId(node.columnName);
-              const out = srcToOut[`${t}\u0000${c}`];
-              return out != null ? `\`${out}\`` : `\`${t}\`.\`${c}\``;
-            }
-            case 'DOUBLE_VALUE':
-            case 'LONG_VALUE':
-              return String(node.value);
-            case 'FUNCTION': {
-              const args = (node.parameters?.expressions || node.arguments || []).map((a) => exprToString(a, srcToOut));
-              if (args.some((a) => a == null)) return null;
-              return `${node.name}(${args.join(', ')})`;
-            }
-            case 'PARENTHESIS': {
-              const inner = exprToString(node.expression, srcToOut);
-              return inner == null ? null : `(${inner})`;
-            }
-            case 'STRING_VALUE':
-              return typeof node.value === 'string' ? node.value : `'${node.value}'`;
-            default: {
-              if (ops[node['@type']] && node.leftExpression && node.rightExpression) {
-                const l = exprToString(node.leftExpression, srcToOut);
-                const r = exprToString(node.rightExpression, srcToOut);
-                return l == null || r == null ? null : `${l} ${ops[node['@type']]} ${r}`;
+              if (node.setOperationList && Array.isArray(node.setOperationList)) {
+                node.setOperationList.forEach((operation) => {
+                  if (operation?.selectBody) {
+                    swapDatasetRecursive(operation.selectBody, oldId, newId);
+                  }
+                });
               }
-              return null;
-            }
-          }
-        };
-        const rebuildProjectionFromTopSelect = (schema) => {
-          const topItems = schema?.select?.selectBody?.selectItems;
-          const viewTemplate = schema?.viewTemplate;
-          if (!Array.isArray(topItems) || topItems.length === 0 || !viewTemplate?.fromItemInfo) return;
-          // The projection step = the table the inner (viewTemplate) SELECT reads from.
-          const stepName = cleanId(viewTemplate.select?.selectBody?.selectItems?.[0]?.expression?.table?.name);
-          if (!stepName || !viewTemplate.fromItemInfo[stepName]?.columnInfo) return;
-          const colType = {};
-          for (const c of schema.tables?.[0]?.columns || []) colType[cleanId(c.name)] = c.type;
-          // Map each source column ref -> the output name that selects it (for calcs).
-          // The NUL separator must stay an escape: a literal NUL byte anywhere in an
-          // injected function's source makes chrome.scripting.executeScript fail
-          // silently, returning a null result with no error.
-          const srcToOut = {};
-          for (const it of topItems) {
-            const e = it.expression;
-            if (e?.['@type'] === 'COLUMN')
-              srcToOut[`${cleanId(e.table?.name)}\u0000${cleanId(e.columnName)}`] = cleanId(it.alias?.name);
-          }
-          const rebuilt = {};
-          for (const it of topItems) {
-            const name = cleanId(it.alias?.name);
-            const e = it.expression;
-            if (!name || !e) return; // unexpected shape — leave the view untouched
-            if (e['@type'] === 'COLUMN') {
-              rebuilt[name] = {
-                aggregated: false,
-                formattedExpression: `\`${cleanId(e.table?.name)}\`.\`${cleanId(e.columnName)}\``,
-                type: colType[name] || 'STRING'
-              };
-            } else {
-              const fe = exprToString(e, srcToOut);
-              if (fe == null) return; // can't safely reconstruct a calc — abort the rebuild
-              rebuilt[name] = { aggregated: false, formattedExpression: fe, type: colType[name] || 'STRING' };
-            }
-          }
-          viewTemplate.fromItemInfo[stepName] = { columnInfo: rebuilt };
-          // The `calculated` step (if present) just re-projects the calc columns off
-          // the projection step; rebuild it to match the calc columns we kept.
-          if (viewTemplate.fromItemInfo.calculated) {
-            const calc = {};
-            for (const it of topItems) {
-              if (it.expression?.['@type'] !== 'COLUMN') {
+            };
+
+            const updateColumnReferences = (schema, oldId, newId) => {
+              if (!schema?.tables) return;
+              schema.tables.forEach((table) => {
+                if (!table.columns) return;
+                table.columns.forEach((col) => {
+                  if (col.referenceDataSourceId === oldId) col.referenceDataSourceId = newId;
+                });
+              });
+            };
+
+            const updateMappingExpressions = (viewTemplate, oldId, newId) => {
+              if (!viewTemplate?.fromItemInfo) return;
+              const oldStr = cleanId(oldId);
+              const newStr = cleanId(newId);
+              const replaceId = (value) => (typeof value !== 'string' ? value : value.replaceAll(oldStr, newStr));
+              Object.values(viewTemplate.fromItemInfo).forEach((section) => {
+                if (!section?.columnInfo) return;
+                Object.values(section.columnInfo).forEach((col) => {
+                  if (col.formattedExpression) col.formattedExpression = replaceId(col.formattedExpression);
+                });
+              });
+            };
+
+            // The id sweep repoints the input but leaves the available-column palette
+            // (fromItemInfo.columnInfo) listing the ORIGIN's columns under the target's
+            // id, so it shows columns the target doesn't have and omits ones it does.
+            // Rebuild the target-input passthrough entries from the target's real
+            // schema: drop every entry that is a bare `targetId`.`col` ref and re-add
+            // one per target column. Computed expressions and other inputs' refs (e.g.
+            // a join's base alias) aren't bare target refs, so they're left untouched.
+            // Skipped when the target schema isn't known (compatible-schema migrations
+            // don't fetch it, and their swept palette has no dangling columns anyway).
+            const regenerateTargetPalette = (viewTemplate, newId, columnTypes) => {
+              if (!viewTemplate?.fromItemInfo || !columnTypes || Object.keys(columnTypes).length === 0) return;
+              const idClean = cleanId(newId);
+              const escaped = idClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const bareTargetRef = new RegExp('^`' + escaped + '`\\.`[^`]+`$');
+              Object.values(viewTemplate.fromItemInfo).forEach((section) => {
+                if (!section?.columnInfo) return;
+                const kept = {};
+                for (const [key, entry] of Object.entries(section.columnInfo)) {
+                  const fe = entry?.formattedExpression;
+                  if (typeof fe === 'string' && bareTargetRef.test(fe)) continue; // drop stale target passthrough
+                  kept[key] = entry;
+                }
+                const usedKeys = new Set(Object.keys(kept));
+                const rebuilt = { ...kept };
+                for (const [colName, type] of Object.entries(columnTypes)) {
+                  let key = colName;
+                  let n = 1;
+                  while (usedKeys.has(key)) key = `${colName} ${n++}`;
+                  usedKeys.add(key);
+                  rebuilt[key] = { aggregated: false, formattedExpression: `\`${idClean}\`.\`${colName}\``, type };
+                }
+                section.columnInfo = rebuilt;
+              });
+            };
+
+            // Make a multi-input (UNION/JOIN) view's projection step round-trippable.
+            // A view with a calculated column compiles into a logical projection step
+            // (`viewTemplate.fromItemInfo.<step>`, where <step> is the synthetic table
+            // the outer SELECT reads from, e.g. `mapping`). In the `/schema/indexed`
+            // form that step is internally inconsistent as a SAVE payload: it declares
+            // palette columns as refs to raw union-INPUT datasets (which live inside the
+            // sub-select and aren't reachable at the projection level), omits pure
+            // passthrough columns, and is keyed/expressed without table context so the
+            // column rewriter mis-remaps it on a schema change. Saving it yields an
+            // unqueryable view ("Invalid alias: `mapping`" / "Invalid column(s)
+            // referenced"). Rebuild the step instead from `schema.select` — the
+            // top-level resolved query, the one representation that carries table
+            // context and is therefore remapped correctly by the rewriter + id sweep
+            // above. Each output column maps to its real source ref (`base`/joined
+            // table), and calculated columns are reconstructed from their expression
+            // tree with source column refs resolved back to sibling output names. A
+            // no-op for views without this projection shape (single-input views, etc.).
+            const exprToString = (node, srcToOut) => {
+              if (!node || typeof node !== 'object') return null;
+              const ops = { ADDITION: '+', DIVISION: '/', MODULO: '%', MULTIPLICATION: '*', SUBTRACTION: '-' };
+              switch (node['@type']) {
+                case 'CAST':
+                  return exprToString(node.leftExpression, srcToOut);
+                case 'COLUMN': {
+                  const t = cleanId(node.table?.name);
+                  const c = cleanId(node.columnName);
+                  const out = srcToOut[`${t}\u0000${c}`];
+                  return out != null ? `\`${out}\`` : `\`${t}\`.\`${c}\``;
+                }
+                case 'DOUBLE_VALUE':
+                case 'LONG_VALUE':
+                  return String(node.value);
+                case 'FUNCTION': {
+                  const args = (node.parameters?.expressions || node.arguments || []).map((a) => exprToString(a, srcToOut));
+                  if (args.some((a) => a == null)) return null;
+                  return `${node.name}(${args.join(', ')})`;
+                }
+                case 'PARENTHESIS': {
+                  const inner = exprToString(node.expression, srcToOut);
+                  return inner == null ? null : `(${inner})`;
+                }
+                case 'STRING_VALUE':
+                  return typeof node.value === 'string' ? node.value : `'${node.value}'`;
+                default: {
+                  if (ops[node['@type']] && node.leftExpression && node.rightExpression) {
+                    const l = exprToString(node.leftExpression, srcToOut);
+                    const r = exprToString(node.rightExpression, srcToOut);
+                    return l == null || r == null ? null : `${l} ${ops[node['@type']]} ${r}`;
+                  }
+                  return null;
+                }
+              }
+            };
+            const rebuildProjectionFromTopSelect = (schema) => {
+              const topItems = schema?.select?.selectBody?.selectItems;
+              const viewTemplate = schema?.viewTemplate;
+              if (!Array.isArray(topItems) || topItems.length === 0 || !viewTemplate?.fromItemInfo) return;
+              // The projection step = the table the inner (viewTemplate) SELECT reads from.
+              const stepName = cleanId(viewTemplate.select?.selectBody?.selectItems?.[0]?.expression?.table?.name);
+              if (!stepName || !viewTemplate.fromItemInfo[stepName]?.columnInfo) return;
+              const colType = {};
+              for (const c of schema.tables?.[0]?.columns || []) colType[cleanId(c.name)] = c.type;
+              // Map each source column ref -> the output name that selects it (for calcs).
+              // The NUL separator must stay an escape: a literal NUL byte anywhere in an
+              // injected function's source makes chrome.scripting.executeScript fail
+              // silently, returning a null result with no error.
+              const srcToOut = {};
+              for (const it of topItems) {
+                const e = it.expression;
+                if (e?.['@type'] === 'COLUMN')
+                  srcToOut[`${cleanId(e.table?.name)}\u0000${cleanId(e.columnName)}`] = cleanId(it.alias?.name);
+              }
+              const rebuilt = {};
+              for (const it of topItems) {
                 const name = cleanId(it.alias?.name);
-                calc[name] = {
-                  aggregated: false,
-                  formattedExpression: `\`${stepName}\`.\`${name}\``,
-                  type: colType[name] || 'STRING'
-                };
+                const e = it.expression;
+                if (!name || !e) return; // unexpected shape — leave the view untouched
+                if (e['@type'] === 'COLUMN') {
+                  rebuilt[name] = {
+                    aggregated: false,
+                    formattedExpression: `\`${cleanId(e.table?.name)}\`.\`${cleanId(e.columnName)}\``,
+                    type: colType[name] || 'STRING'
+                  };
+                } else {
+                  const fe = exprToString(e, srcToOut);
+                  if (fe == null) return; // can't safely reconstruct a calc — abort the rebuild
+                  rebuilt[name] = { aggregated: false, formattedExpression: fe, type: colType[name] || 'STRING' };
+                }
               }
+              viewTemplate.fromItemInfo[stepName] = { columnInfo: rebuilt };
+              // The `calculated` step (if present) just re-projects the calc columns off
+              // the projection step; rebuild it to match the calc columns we kept.
+              if (viewTemplate.fromItemInfo.calculated) {
+                const calc = {};
+                for (const it of topItems) {
+                  if (it.expression?.['@type'] !== 'COLUMN') {
+                    const name = cleanId(it.alias?.name);
+                    calc[name] = {
+                      aggregated: false,
+                      formattedExpression: `\`${stepName}\`.\`${name}\``,
+                      type: colType[name] || 'STRING'
+                    };
+                  }
+                }
+                viewTemplate.fromItemInfo.calculated = { columnInfo: calc };
+              }
+            };
+
+            const payload = JSON.parse(JSON.stringify(viewDefinition));
+            swapDatasetRecursive(payload.viewTemplate?.select?.selectBody, originId, targetId);
+            updateColumnReferences(payload, originId, targetId);
+            updateMappingExpressions(payload.viewTemplate, originId, targetId);
+            const cleaned = JSON.parse(JSON.stringify(payload).replaceAll(originId, targetId));
+            // Run after the id sweep so the palette is rebuilt against the target id.
+            // Non-fatal: a failure here must not block the (already-correct) migration.
+            try {
+              regenerateTargetPalette(cleaned.viewTemplate, targetId, targetColumnTypes);
+            } catch (paletteErr) {
+              console.warn('[migrate] view palette regeneration skipped:', paletteErr);
             }
-            viewTemplate.fromItemInfo.calculated = { columnInfo: calc };
+            // Rebuild the projection step so multi-input + calc views round-trip (see
+            // above). Runs last so it reads the fully-remapped top-level select.
+            try {
+              rebuildProjectionFromTopSelect(cleaned);
+            } catch (projErr) {
+              console.warn('[migrate] view projection rebuild skipped:', projErr);
+            }
+            const updatedPayload = {
+              dataProviderType: null,
+              dataSourceName: payload.name,
+              schema: cleaned,
+              trigger: {}
+            };
+
+            const putResponse = await fetch(`/api/query/v1/views/${viewId}`, {
+              body: JSON.stringify(updatedPayload),
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              method: 'PUT'
+            });
+            if (!putResponse.ok) {
+              const text = await putResponse.text().catch(() => '');
+              return {
+                error: `PUT view HTTP ${putResponse.status}: ${text}`.trim(),
+                retryAfter: putResponse.headers.get('Retry-After'),
+                status: putResponse.status,
+                success: false
+              };
+            }
+            return { success: true };
+          } catch (err) {
+            return { error: err?.message || String(err), name: err?.name, success: false };
           }
-        };
-
-        const payload = JSON.parse(JSON.stringify(viewDefinition));
-        swapDatasetRecursive(payload.viewTemplate?.select?.selectBody, originId, targetId);
-        updateColumnReferences(payload, originId, targetId);
-        updateMappingExpressions(payload.viewTemplate, originId, targetId);
-        const cleaned = JSON.parse(JSON.stringify(payload).replaceAll(originId, targetId));
-        // Run after the id sweep so the palette is rebuilt against the target id.
-        // Non-fatal: a failure here must not block the (already-correct) migration.
-        try {
-          regenerateTargetPalette(cleaned.viewTemplate, targetId, targetColumnTypes);
-        } catch (paletteErr) {
-          console.warn('[migrate] view palette regeneration skipped:', paletteErr);
-        }
-        // Rebuild the projection step so multi-input + calc views round-trip (see
-        // above). Runs last so it reads the fully-remapped top-level select.
-        try {
-          rebuildProjectionFromTopSelect(cleaned);
-        } catch (projErr) {
-          console.warn('[migrate] view projection rebuild skipped:', projErr);
-        }
-        const updatedPayload = {
-          dataProviderType: null,
-          dataSourceName: payload.name,
-          schema: cleaned,
-          trigger: {}
-        };
-
-        const putResponse = await fetch(`/api/query/v1/views/${viewId}`, {
-          body: JSON.stringify(updatedPayload),
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!putResponse.ok) {
-          const text = await putResponse.text().catch(() => '');
-          return { error: `PUT view HTTP ${putResponse.status}: ${text}`.trim(), success: false };
-        }
-        return { success: true };
-      } catch (err) {
-        return { error: err?.message || String(err), success: false };
-      }
-    },
-    [viewId, viewDefinition, originId, targetId, targetColumnTypes],
-    tabId
+        },
+        [viewId, viewDefinition, originId, targetId, targetColumnTypes],
+        tabId
+      ),
+    { getFailure: getResultFailure, profile: RETRY_SAFE }
   );
 }
 
 // `name` here is the schema's ("defaultView"), not the dataset's, so no
 // `dataSourceName` is sent; the server only renames when one is.
 async function putSchemaViewInPage(viewId, viewDefinition, originId, targetId, tabId) {
-  return executeInPage(
-    async (viewId, viewDefinition, originId, targetId) => {
-      try {
-        const schema = JSON.parse(JSON.stringify(viewDefinition).replaceAll(originId, targetId));
-        const putResponse = await fetch(`/api/query/v1/views/${viewId}`, {
-          body: JSON.stringify({ schema }),
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!putResponse.ok) {
-          const text = await putResponse.text().catch(() => '');
-          return { error: `PUT view HTTP ${putResponse.status}: ${text}`.trim(), success: false };
-        }
-        return { success: true };
-      } catch (err) {
-        return { error: err?.message || String(err), success: false };
-      }
-    },
-    [viewId, viewDefinition, originId, targetId],
-    tabId
+  return withRetry(
+    () =>
+      executeInPage(
+        async (viewId, viewDefinition, originId, targetId) => {
+          try {
+            const schema = JSON.parse(JSON.stringify(viewDefinition).replaceAll(originId, targetId));
+            const putResponse = await fetch(`/api/query/v1/views/${viewId}`, {
+              body: JSON.stringify({ schema }),
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              method: 'PUT'
+            });
+            if (!putResponse.ok) {
+              const text = await putResponse.text().catch(() => '');
+              return {
+                error: `PUT view HTTP ${putResponse.status}: ${text}`.trim(),
+                retryAfter: putResponse.headers.get('Retry-After'),
+                status: putResponse.status,
+                success: false
+              };
+            }
+            return { success: true };
+          } catch (err) {
+            return { error: err?.message || String(err), name: err?.name, success: false };
+          }
+        },
+        [viewId, viewDefinition, originId, targetId],
+        tabId
+      ),
+    { getFailure: getResultFailure, profile: RETRY_SAFE }
   );
 }
 
 async function swapCardInputFast(cardId, originId, targetId, tabId) {
-  return executeInPage(
-    async (cardId, originId, targetId) => {
-      try {
-        const response = await fetch(`/api/content/v1/cards/${cardId}/datasource/${targetId}?currentDsId=${originId}`, {
-          body: '{}',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!response.ok) {
-          const text = await response.text().catch(() => '');
-          return { error: `HTTP ${response.status}: ${text}`.trim(), success: false };
-        }
-        return { success: true };
-      } catch (err) {
-        return { error: err?.message || String(err), success: false };
-      }
-    },
-    [cardId, originId, targetId],
-    tabId
+  return withRetry(
+    () =>
+      executeInPage(
+        async (cardId, originId, targetId) => {
+          try {
+            const response = await fetch(`/api/content/v1/cards/${cardId}/datasource/${targetId}?currentDsId=${originId}`, {
+              body: '{}',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              method: 'PUT'
+            });
+            if (!response.ok) {
+              const text = await response.text().catch(() => '');
+              return {
+                error: `HTTP ${response.status}: ${text}`.trim(),
+                retryAfter: response.headers.get('Retry-After'),
+                status: response.status,
+                success: false
+              };
+            }
+            return { success: true };
+          } catch (err) {
+            return { error: err?.message || String(err), name: err?.name, success: false };
+          }
+        },
+        [cardId, originId, targetId],
+        tabId
+      ),
+    { getFailure: getResultFailure, profile: RETRY_REJECTED }
   );
 }
 
@@ -1481,95 +1535,96 @@ export async function migrateAllDownstreamContent({
   }
 
   // Phase 2: cards / datasets / dataflows. Cards consume both Beast Mode remaps.
-  await Promise.allSettled(
-    MIGRATE_TYPES.filter((type) => type.key !== 'beastModes').map(async (type) => {
-      const items = selectedItems?.[type.key] || [];
-      const attempted = items.map((i) => ({ id: i.id, name: i.name || String(i.id) }));
+  // Every item of every type shares one pool, so the write cap holds however many types are selected.
+  const swapOptions = {
+    beastModeIdRemap,
+    beastModeNameByLegacyId,
+    beastModeNumericByLegacyId,
+    beastModeNumericRemap,
+    cardBeastModeResolutions,
+    columnMap,
+    droppedColumns,
+    knownColumnNames,
+    originId,
+    originName,
+    pdpMap,
+    tabId,
+    targetColumnTypes,
+    targetId,
+    targetName,
+    useFullPath
+  };
+  const typeRuns = [];
+  for (const type of MIGRATE_TYPES.filter((type) => type.key !== 'beastModes')) {
+    const items = selectedItems?.[type.key] || [];
+    if (items.length === 0) {
+      // Nothing selected for this type: record an empty result but emit no
+      // progress, so the UI's progress tally counts only types actually being
+      // migrated (see the beastModes branch above).
+      results.set(type.key, {
+        attempted: [],
+        count: 0,
+        droppedFilters: [],
+        errors: [],
+        failed: 0,
+        manualReview: [],
+        mergedInputs: [],
+        skipped: [],
+        succeeded: 0
+      });
+      continue;
+    }
+    onProgress?.({ count: items.length, status: 'transferring', typeKey: type.key });
+    typeRuns.push({ items, remaining: items.length, responses: new Array(items.length), typeKey: type.key });
+  }
 
-      if (items.length === 0) {
-        // Nothing selected for this type: record an empty result but emit no
-        // progress, so the UI's progress tally counts only types actually being
-        // migrated (see the beastModes branch above).
-        const result = {
-          attempted: [],
-          count: 0,
-          droppedFilters: [],
-          errors: [],
-          failed: 0,
-          manualReview: [],
-          mergedInputs: [],
-          skipped: [],
-          succeeded: 0
-        };
-        results.set(type.key, result);
-        return;
-      }
+  const cardRun = typeRuns.find((run) => run.typeKey === 'cards');
+  const cardAlerts = cardRun
+    ? await getCardAlerts(
+        cardRun.items.map((i) => i.id),
+        tabId
+      ).catch((err) => new Error(err?.message || String(err)))
+    : null;
 
-      onProgress?.({ count: items.length, status: 'transferring', typeKey: type.key });
-
-      const droppedFilters = [];
-      const errors = [];
-      const manualReview = [];
-      const mergedInputs = [];
-      const skipped = [];
-      let succeeded = 0;
-      const isCards = type.key === 'cards';
-      const cardAlerts = isCards
-        ? await getCardAlerts(
-            items.map((i) => i.id),
-            tabId
-          ).catch((err) => new Error(err?.message || String(err)))
-        : null;
-      const swappedCards = [];
-      for (const item of items) {
-        const cached = definitionsByItemKey?.get?.(makeItemKey(type.key, item.id))?.definition;
-        const resp = await dispatchSwap(type.key, item, {
-          beastModeIdRemap,
-          beastModeNameByLegacyId,
-          beastModeNumericByLegacyId,
-          beastModeNumericRemap,
-          cachedDefinition: cached,
-          cardBeastModeResolutions,
-          columnMap,
-          droppedColumns,
-          knownColumnNames,
-          originId,
-          originName,
-          pdpMap,
-          tabId,
-          targetColumnTypes,
-          targetId,
-          targetName,
-          useFullPath
-        }).catch((err) => ({ error: err?.message || String(err), success: false }));
-        if (resp?.skipped) {
-          // Deliberately not written, so this is not a failure. The user was
-          // warned before migrating and has to repoint it in Domo.
-          skipped.push({
-            id: item.id,
-            name: item.name || String(item.id),
-            reason: resp.skipReason || 'could not be repointed safely'
-          });
-        } else if (resp?.success) {
-          succeeded++;
-          if (isCards) swappedCards.push(item);
-          // SQL dataflow statements we couldn't safely rewrite (origin SELECT *,
-          // etc.). The input still repointed; the user must fix these by hand.
-          if (Array.isArray(resp.unhandled) && resp.unhandled.length > 0) {
-            manualReview.push({ id: item.id, name: item.name || String(item.id) });
-          }
-          if (resp.mergedInput) {
-            mergedInputs.push({ id: item.id, name: item.name || String(item.id) });
-          }
-          if (resp.droppedFilters > 0) {
-            droppedFilters.push({ count: resp.droppedFilters, id: item.id, name: item.name || String(item.id) });
-          }
-        } else {
-          errors.push({ error: describeSwapFailure(resp), id: item.id });
+  const finishType = async ({ items, responses, typeKey }) => {
+    const droppedFilters = [];
+    const errors = [];
+    const manualReview = [];
+    const mergedInputs = [];
+    const skipped = [];
+    const swappedCards = [];
+    let succeeded = 0;
+    items.forEach((item, index) => {
+      const resp = responses[index];
+      if (resp?.skipped) {
+        // Deliberately not written, so this is not a failure. The user was
+        // warned before migrating and has to repoint it in Domo.
+        skipped.push({
+          id: item.id,
+          name: item.name || String(item.id),
+          reason: resp.skipReason || 'could not be repointed safely'
+        });
+      } else if (resp?.success) {
+        succeeded++;
+        if (typeKey === 'cards') swappedCards.push(item);
+        // SQL dataflow statements we couldn't safely rewrite (origin SELECT *,
+        // etc.). The input still repointed; the user must fix these by hand.
+        if (Array.isArray(resp.unhandled) && resp.unhandled.length > 0) {
+          manualReview.push({ id: item.id, name: item.name || String(item.id) });
         }
+        if (resp.mergedInput) {
+          mergedInputs.push({ id: item.id, name: item.name || String(item.id) });
+        }
+        if (resp.droppedFilters > 0) {
+          droppedFilters.push({ count: resp.droppedFilters, id: item.id, name: item.name || String(item.id) });
+        }
+      } else {
+        errors.push({ error: describeSwapFailure(resp), id: item.id });
       }
+    });
 
-      const alertRepair = isCards
+    const alertRepair =
+      typeKey === 'cards'
         ? await repairCardAlerts({
             beastModeRemaps: buildCardAlertBeastModeRemaps(
               beastModeIdRemap,
@@ -1586,27 +1641,40 @@ export async function migrateAllDownstreamContent({
             targetId
           })
         : { issues: [], updated: 0 };
-      for (const issue of alertRepair.issues) {
-        if (issue.cardId == null || manualReview.some((m) => String(m.id) === String(issue.cardId))) continue;
-        manualReview.push({ id: issue.cardId, name: issue.cardName });
-      }
+    for (const issue of alertRepair.issues) {
+      if (issue.cardId == null || manualReview.some((m) => String(m.id) === String(issue.cardId))) continue;
+      manualReview.push({ id: issue.cardId, name: issue.cardName });
+    }
 
-      const result = {
-        alertIssues: alertRepair.issues,
-        alertsUpdated: alertRepair.updated,
-        attempted,
-        count: items.length,
-        droppedFilters,
-        errors,
-        failed: errors.length,
-        manualReview,
-        mergedInputs,
-        skipped,
-        succeeded
-      };
-      results.set(type.key, result);
-      onProgress?.({ count: items.length, result, status: 'done', typeKey: type.key });
-    })
+    const result = {
+      alertIssues: alertRepair.issues,
+      alertsUpdated: alertRepair.updated,
+      attempted: items.map((i) => ({ id: i.id, name: i.name || String(i.id) })),
+      count: items.length,
+      droppedFilters,
+      errors,
+      failed: errors.length,
+      manualReview,
+      mergedInputs,
+      skipped,
+      succeeded
+    };
+    results.set(typeKey, result);
+    onProgress?.({ count: items.length, result, status: 'done', typeKey });
+  };
+
+  await promisePool(
+    typeRuns.flatMap((run) =>
+      run.items.map((item, index) => async () => {
+        run.responses[index] = await dispatchSwap(run.typeKey, item, {
+          ...swapOptions,
+          cachedDefinition: definitionsByItemKey?.get?.(makeItemKey(run.typeKey, item.id))?.definition
+        }).catch((err) => ({ error: err?.message || String(err), success: false }));
+        run.remaining--;
+        if (run.remaining === 0) await finishType(run);
+      })
+    ),
+    { concurrency: MIGRATION_WRITE_CONCURRENCY }
   );
 
   if ([...results.values()].some((result) => result.succeeded > 0)) {
@@ -2116,6 +2184,7 @@ async function migrateBeastModes({
       .map((bm) => [String(bm.id), bm.name || String(bm.id)])
   );
   const targetByName = new Map((targetBeastModes || []).map((b) => [b.name, b]));
+  const targetIdsBefore = new Set((targetBeastModes || []).map((b) => String(b.id)));
   const applyRemap = hasEffectiveMapping(columnMap);
   const toCreate = [];
   const toUpdate = [];
@@ -2244,24 +2313,53 @@ async function migrateBeastModes({
         buildable.push({ entry, record: c });
       }
       if (buildable.length === 0) continue;
-      let response;
-      try {
-        response = await createDatasetFunctions({ functions: buildable.map((b) => b.entry), tabId });
-      } catch (err) {
-        const error = describeBeastModeCreateError(err);
-        for (const b of buildable) errors.push({ error, id: b.record.origin.id });
-        continue;
-      }
       // Prefer the order-preserving bulk response (collision-safe for duplicate
       // names); anything it doesn't surface falls through to a name re-read.
-      const created = extractCreatedFunctions(response);
-      for (let i = 0; i < buildable.length; i++) {
-        const c = buildable[i].record;
-        if (created[i]) {
-          mapIds(c.origin, created[i], c.name);
-          succeeded++;
-        } else {
-          unresolved.push(c);
+      const recordCreated = (batch, response) => {
+        const created = extractCreatedFunctions(response);
+        batch.forEach((b, i) => {
+          if (created[i]) {
+            mapIds(b.record.origin, created[i], b.record.name);
+            succeeded++;
+          } else {
+            unresolved.push(b.record);
+          }
+        });
+      };
+      const create = (batch) =>
+        withRetry(() => createDatasetFunctions({ functions: batch.map((b) => b.entry), tabId }), {
+          profile: RETRY_REJECTED
+        });
+      try {
+        recordCreated(buildable, await create(buildable));
+      } catch (err) {
+        if (buildable.length === 1 || !isDefiniteClientError(err)) {
+          const error = describeBeastModeCreateError(err);
+          for (const b of buildable) errors.push({ error, id: b.record.origin.id });
+          continue;
+        }
+        // Domo refused the wave, so create each on its own to find the one it
+        // refuses. One that now exists on the target and didn't before has landed.
+        let presentByName;
+        try {
+          presentByName = new Map((await getDatasetFunctions(targetId, tabId)).map((b) => [b.name, b]));
+        } catch {
+          const error = describeBeastModeCreateError(err);
+          for (const b of buildable) errors.push({ error, id: b.record.origin.id });
+          continue;
+        }
+        for (const b of buildable) {
+          const present = presentByName.get(b.record.name);
+          if (present && !targetIdsBefore.has(String(present.id))) {
+            mapIds(b.record.origin, present, b.record.name);
+            succeeded++;
+            continue;
+          }
+          try {
+            recordCreated([b], await create([b]));
+          } catch (itemErr) {
+            errors.push({ error: describeBeastModeCreateError(itemErr), id: b.record.origin.id });
+          }
         }
       }
       if (unresolved.length > 0) await resolveCreatedByName(unresolved);
@@ -2295,12 +2393,17 @@ async function migrateBeastModes({
       });
     }
     if (writes.length > 0) {
-      try {
-        await updateDatasetFunctions({ functions: writes.map((w) => w.entry), tabId });
-        // Both remaps were already seeded for overwrites during classification.
-        succeeded += writes.length;
-      } catch (err) {
-        for (const w of writes) errors.push({ error: err?.message || String(err), id: w.record.origin.id });
+      const write = (chunk) => updateDatasetFunctions({ functions: chunk.map((w) => w.entry), tabId });
+      const outcomes = await batchWithFallback(writes, {
+        chunkSize: BEAST_MODE_UPDATE_CHUNK_SIZE,
+        profile: RETRY_SAFE,
+        sendBatch: write,
+        sendOne: (w) => write([w])
+      });
+      // Both remaps were already seeded for overwrites during classification.
+      for (const outcome of outcomes) {
+        if (outcome.ok) succeeded++;
+        else errors.push({ error: outcome.error?.message || String(outcome.error), id: outcome.item.record.origin.id });
       }
     }
   }

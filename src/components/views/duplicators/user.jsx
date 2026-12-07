@@ -353,7 +353,8 @@ function buildDuplicationLogRows({ result, source }) {
 
   // GROUP per group
   const groupError = result.errors.find((e) => e.step === 'addGroups');
-  if (groupError) {
+  const groupErrors = result.groupResults?.errors || [];
+  if (groupError && groupErrors.length === 0) {
     rows.push(
       baseRow({
         'Notes': groupError.message,
@@ -370,6 +371,18 @@ function buildDuplicationLogRows({ result, source }) {
           'Object Name': g.groupName,
           'Object Type': 'GROUP',
           'Status': 'ADDED'
+        })
+      );
+    }
+    const groupNames = new Map((result.groupResults?.attempted || []).map((g) => [String(g.groupId), g.groupName]));
+    for (const e of groupErrors) {
+      rows.push(
+        baseRow({
+          'Notes': e.error,
+          'Object ID': e.id,
+          'Object Name': groupNames.get(String(e.id)) || '',
+          'Object Type': 'GROUP',
+          'Status': 'FAILED'
         })
       );
     }

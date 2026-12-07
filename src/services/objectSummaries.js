@@ -1,7 +1,7 @@
 import { DomoObject } from '@/models/DomoObject';
 import { fetchObjectDetailsInPage, getObjectType } from '@/models/DomoObjectType';
-import { DEPENDENCY_FETCH_CONCURRENCY } from '@/utils/constants';
 import { executeInPage } from '@/utils/executeInPage';
+import { promisePool } from '@/utils/promisePool';
 
 /**
  * Resolve a mixed bag of object references to a display name and a link, using
@@ -20,14 +20,10 @@ import { executeInPage } from '@/utils/executeInPage';
 export async function resolveObjectSummaries({ baseUrl, refs, tabId = null }) {
   const targets = uniqueTargets(refs);
   const summaries = new Map();
-  let next = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(DEPENDENCY_FETCH_CONCURRENCY, targets.length) }, async () => {
-      while (next < targets.length) {
-        const target = targets[next++];
-        const summary = await resolveSummary({ baseUrl, tabId, target });
-        if (summary.name || summary.url) summaries.set(target.key, summary);
-      }
+  await promisePool(
+    targets.map((target) => async () => {
+      const summary = await resolveSummary({ baseUrl, tabId, target });
+      if (summary.name || summary.url) summaries.set(target.key, summary);
     })
   );
   return summaries;

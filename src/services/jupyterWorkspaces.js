@@ -1,4 +1,5 @@
 import { executeInPage } from '@/utils/executeInPage';
+import { getResultFailure, RETRY_SAFE, withRetry } from '@/utils/retry';
 
 import { hasEffectiveMapping } from './columnRewriter';
 
@@ -108,7 +109,9 @@ export async function getJupyterWorkspacesForDataflow(dataflowId, tabId = null) 
             .filter((notebook) => notebook?.workspaceId)
             .map(async (notebook) => {
               try {
-                const workspaceResponse = await fetch(`/api/datascience/v1/workspaces/${notebook.workspaceId}?instances=false`);
+                const workspaceResponse = await fetch(
+                  `/api/datascience/v1/workspaces/${notebook.workspaceId}?instances=false`
+                );
                 if (!workspaceResponse.ok) return { id: notebook.workspaceId, notebook };
                 return { ...(await workspaceResponse.json()), notebook };
               } catch {
@@ -125,7 +128,9 @@ export async function getJupyterWorkspacesForDataflow(dataflowId, tabId = null) 
     tabId
   );
   if (!result?.workspaces) {
-    throw new Error(result?.error ? `Could not load Jupyter Workspaces: ${result.error}` : 'Could not load Jupyter Workspaces');
+    throw new Error(
+      result?.error ? `Could not load Jupyter Workspaces: ${result.error}` : 'Could not load Jupyter Workspaces'
+    );
   }
   return result.workspaces;
 }
@@ -214,7 +219,9 @@ export async function getJupyterWorkspacesForDatasets(datasetIds, tabId = null, 
   // A swallowed failure would read as "no workspace uses these datasets", which
   // is indistinguishable from the normal empty answer, so surface it instead.
   if (!result?.workspaces) {
-    throw new Error(result?.error ? `Could not load Jupyter Workspaces: ${result.error}` : 'Could not load Jupyter Workspaces');
+    throw new Error(
+      result?.error ? `Could not load Jupyter Workspaces: ${result.error}` : 'Could not load Jupyter Workspaces'
+    );
   }
   return result.workspaces;
 }
@@ -315,110 +322,127 @@ export async function getOwnedJupyterWorkspaces(userId, tabId = null) {
  * @param {number|null} [params.tabId] - Optional Chrome tab ID
  * @returns {Promise<{success: boolean, error?: string, mergedInput?: boolean, skipped?: boolean, skipReason?: string, unhandled?: string[]}>}
  */
-export async function swapJupyterWorkspaceInput({
-  columnMap,
-  droppedColumns,
-  originId,
-  tabId = null,
-  targetId,
-  workspace
-}) {
+export async function swapJupyterWorkspaceInput({ columnMap, droppedColumns, originId, tabId = null, targetId, workspace }) {
   if (!workspace?.id) return { error: 'Jupyter Workspace has no ID', success: false };
 
-  const result = await executeInPage(
-    async (workspaceId, originId, targetId) => {
-      const url = `/api/datascience/v1/workspaces/${workspaceId}?instances=false`;
-      const MISSING_OR_DENIED = "Domo says this Jupyter Workspace doesn't exist or you can't open it, so nothing was changed.";
-      // Domo's `message` is usually just the HTTP reason ("Not Found"), while
-      // `localizedMessage` carries the reason worth reading.
-      const readFailure = async (response) => {
-        const text = await response.text().catch(() => '');
-        let detail = text.trim();
-        let toe = '';
-        try {
-          const parsed = JSON.parse(text);
-          detail = parsed?.localizedMessage || parsed?.message || '';
-          toe = parsed?.toe || '';
-        } catch {
-          // Not JSON, so the raw body is the best detail available.
-        }
-        if (!detail) detail = 'Domo gave no reason';
-        return { message: `HTTP ${response.status}: ${detail}${toe ? ` (Domo trace ${toe})` : ''}`, text };
-      };
+  const result = await withRetry(
+    () =>
+      executeInPage(
+        async (workspaceId, originId, targetId) => {
+          const url = `/api/datascience/v1/workspaces/${workspaceId}?instances=false`;
+          const MISSING_OR_DENIED =
+            "Domo says this Jupyter Workspace doesn't exist or you can't open it, so nothing was changed.";
+          // Domo's `message` is usually just the HTTP reason ("Not Found"), while
+          // `localizedMessage` carries the reason worth reading.
+          const readFailure = async (response) => {
+            const text = await response.text().catch(() => '');
+            let detail = text.trim();
+            let toe = '';
+            try {
+              const parsed = JSON.parse(text);
+              detail = parsed?.localizedMessage || parsed?.message || '';
+              toe = parsed?.toe || '';
+            } catch {
+              // Not JSON, so the raw body is the best detail available.
+            }
+            if (!detail) detail = 'Domo gave no reason';
+            return { message: `HTTP ${response.status}: ${detail}${toe ? ` (Domo trace ${toe})` : ''}`, text };
+          };
 
-      try {
-        const getResponse = await fetch(url);
-        if (getResponse.status === 403) {
-          return { error: "You don't have permission to open this Jupyter Workspace, so it wasn't changed.", success: false };
-        }
-        if (getResponse.status === 404) {
-          return { error: MISSING_OR_DENIED, success: false };
-        }
-        if (!getResponse.ok) {
-          return { error: (await readFailure(getResponse)).message, success: false };
-        }
-        const saved = await getResponse.json();
+          try {
+            const getResponse = await fetch(url);
+            if (getResponse.status === 403) {
+              return {
+                error: "You don't have permission to open this Jupyter Workspace, so it wasn't changed.",
+                success: false
+              };
+            }
+            if (getResponse.status === 404) {
+              return { error: MISSING_OR_DENIED, success: false };
+            }
+            if (!getResponse.ok) {
+              return {
+                error: (await readFailure(getResponse)).message,
+                retryAfter: getResponse.headers.get('Retry-After'),
+                status: getResponse.status,
+                success: false
+              };
+            }
+            const saved = await getResponse.json();
 
-        const inputs = Array.isArray(saved?.inputConfiguration) ? saved.inputConfiguration : [];
-        const matched = inputs.filter((entry) => entry && String(entry.dataSourceId) === String(originId));
-        if (matched.length === 0) {
-          return { skipped: true, skipReason: 'no longer reads this DataSet', success: false };
-        }
-        const mergedInput = inputs.some((entry) => entry && String(entry.dataSourceId) === String(targetId));
-        const writesOrigin = (Array.isArray(saved?.outputConfiguration) ? saved.outputConfiguration : []).some(
-          (entry) => entry && String(entry.dataSourceId) === String(originId)
-        );
+            const inputs = Array.isArray(saved?.inputConfiguration) ? saved.inputConfiguration : [];
+            const matched = inputs.filter((entry) => entry && String(entry.dataSourceId) === String(originId));
+            if (matched.length === 0) {
+              return { skipped: true, skipReason: 'no longer reads this DataSet', success: false };
+            }
+            const mergedInput = inputs.some((entry) => entry && String(entry.dataSourceId) === String(targetId));
+            const writesOrigin = (Array.isArray(saved?.outputConfiguration) ? saved.outputConfiguration : []).some(
+              (entry) => entry && String(entry.dataSourceId) === String(originId)
+            );
 
-        for (const entry of matched) {
-          entry.dataSourceId = targetId;
-        }
-        // A null bootstrapKernel is how Domo is told this save has nothing to do
-        // with the kernel: it then leaves the stored flag alone rather than
-        // rewriting it from a value we only echoed back.
-        saved.bootstrapKernel = null;
+            for (const entry of matched) {
+              entry.dataSourceId = targetId;
+            }
+            // A null bootstrapKernel is how Domo is told this save has nothing to do
+            // with the kernel: it then leaves the stored flag alone rather than
+            // rewriting it from a value we only echoed back.
+            saved.bootstrapKernel = null;
 
-        const putResponse = await fetch(url, {
-          // The whole object goes back: Domo deletes and re-inserts every
-          // configuration list on save, so anything omitted here is dropped.
-          body: JSON.stringify(saved),
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!putResponse.ok) {
-          const failure = await readFailure(putResponse);
-          // Matched against the whole body, since Domo reports the refusal by
-          // exception class and not always in a field we read.
-          if (/WorkspaceDataSetPermission/i.test(failure.text)) {
-            return {
-              error:
-                "You don't have access to the target DataSet, so Domo won't let it be added as an input to this Jupyter Workspace.",
-              success: false
-            };
+            const putResponse = await fetch(url, {
+              // The whole object goes back: Domo deletes and re-inserts every
+              // configuration list on save, so anything omitted here is dropped.
+              body: JSON.stringify(saved),
+              headers: { 'Content-Type': 'application/json' },
+              method: 'PUT'
+            });
+            if (!putResponse.ok) {
+              const failure = await readFailure(putResponse);
+              // Matched against the whole body, since Domo reports the refusal by
+              // exception class and not always in a field we read.
+              if (/WorkspaceDataSetPermission/i.test(failure.text)) {
+                return {
+                  error:
+                    "You don't have access to the target DataSet, so Domo won't let it be added as an input to this Jupyter Workspace.",
+                  success: false
+                };
+              }
+              if (putResponse.status === 403) {
+                return {
+                  error: "You don't have permission to edit this Jupyter Workspace, so it wasn't changed.",
+                  success: false
+                };
+              }
+              if (putResponse.status === 404) {
+                return { error: MISSING_OR_DENIED, success: false };
+              }
+              return {
+                error: failure.message,
+                retryAfter: putResponse.headers.get('Retry-After'),
+                status: putResponse.status,
+                success: false
+              };
+            }
+
+            // Best-effort read-back. This endpoint has no known silent no-op, so an
+            // unreadable response body isn't treated as a failed save.
+            const after = await putResponse.json().catch(() => null);
+            if (Array.isArray(after?.inputConfiguration)) {
+              const stale = after.inputConfiguration.some(
+                (entry) => entry && String(entry.dataSourceId) === String(originId)
+              );
+              if (stale)
+                return { error: 'The Jupyter Workspace still reads the original DataSet after saving.', success: false };
+            }
+
+            return { mergedInput, success: true, writesOrigin };
+          } catch (error) {
+            return { error: error.message, name: error.name, success: false };
           }
-          if (putResponse.status === 403) {
-            return { error: "You don't have permission to edit this Jupyter Workspace, so it wasn't changed.", success: false };
-          }
-          if (putResponse.status === 404) {
-            return { error: MISSING_OR_DENIED, success: false };
-          }
-          return { error: failure.message, success: false };
-        }
-
-        // Best-effort read-back. This endpoint has no known silent no-op, so an
-        // unreadable response body isn't treated as a failed save.
-        const after = await putResponse.json().catch(() => null);
-        if (Array.isArray(after?.inputConfiguration)) {
-          const stale = after.inputConfiguration.some((entry) => entry && String(entry.dataSourceId) === String(originId));
-          if (stale) return { error: 'The Jupyter Workspace still reads the original DataSet after saving.', success: false };
-        }
-
-        return { mergedInput, success: true, writesOrigin };
-      } catch (error) {
-        return { error: error.message, success: false };
-      }
-    },
-    [workspace.id, originId, targetId],
-    tabId
+        },
+        [workspace.id, originId, targetId],
+        tabId
+      ),
+    { getFailure: getResultFailure, profile: RETRY_SAFE }
   );
 
   if (!result?.success) return result ?? { error: 'No result came back from the Domo page.', success: false };

@@ -1,6 +1,7 @@
+import { batchWithFallback } from '@/utils/batchWithFallback';
 import { SHARE_BATCH_SIZE } from '@/utils/constants';
 import { isDataflowOutput, isDerivedDatasetType } from '@/utils/datasetTypes';
-import { executeInPage } from '@/utils/executeInPage';
+import { requestInPage } from '@/utils/requestInPage';
 
 import { getAccountIdsForDomoObject, shareAccount } from './accounts';
 import { getAppInstanceCollections, shareAppDbCollection } from './appDb';
@@ -28,27 +29,16 @@ const FULL_COLLECTION_PERMS = 'ADMIN,SHARE,DELETE,WRITE,READ,READ_CONTENT,CREATE
  * @param {string} [params.message='']
  * @param {boolean} [params.sendEmail=false]
  * @param {number|null} [tabId]
- * @returns {Promise<boolean>} true on success
+ * @returns {Promise<true>} Throws on failure, with the response's `status` and `retryAfter`.
  */
 export async function shareContent({ message = '', recipients, resources, sendEmail = false }, tabId = null) {
   if (!resources?.length || !recipients?.length) return true;
-  try {
-    return await executeInPage(
-      async (resources, recipients, message, sendEmail) => {
-        const response = await fetch(`/api/content/v1/share?sendEmail=${sendEmail}`, {
-          body: JSON.stringify({ message, recipients, resources }),
-          headers: { 'Content-Type': 'application/json' },
-          method: 'POST'
-        });
-        return response.ok;
-      },
-      [resources, recipients, message, sendEmail],
-      tabId
-    );
-  } catch (error) {
-    console.warn('Failed to share content:', error);
-    return false;
-  }
+  await requestInPage(
+    `/api/content/v1/share?sendEmail=${sendEmail}`,
+    { body: { message, recipients, resources }, method: 'POST' },
+    tabId
+  );
+  return true;
 }
 
 // Pages, apps and worksheets share through endpoints that take a list of resources,
@@ -100,21 +90,24 @@ export async function shareObjectsWithSelf({ objects, tabId = null, userId }) {
     }
   }
 
+  // A chunk's per-item failures come back in `failures`; a throw means the whole chunk was refused.
   const shareBatched = async (map, shareChunk) => {
     const entries = [...map.values()];
-    for (let i = 0; i < entries.length; i += SHARE_BATCH_SIZE) {
-      const chunk = entries.slice(i, i + SHARE_BATCH_SIZE);
+    const send = async (chunk) => {
       const byId = new Map(chunk.map((entry) => [String(entry.id), entry.objects]));
-      try {
-        const { failures } = await shareChunk(chunk.map((entry) => entry.id));
-        for (const failure of failures) {
-          for (const object of byId.get(String(failure.id)) ?? []) fail(object, failure.error);
-        }
-      } catch (error) {
-        for (const entry of chunk) {
-          for (const object of entry.objects) fail(object, error.message);
-        }
+      const { failures } = await shareChunk(chunk.map((entry) => entry.id));
+      for (const failure of failures) {
+        for (const object of byId.get(String(failure.id)) ?? []) fail(object, failure.error);
       }
+    };
+    const outcomes = await batchWithFallback(entries, {
+      chunkSize: SHARE_BATCH_SIZE,
+      sendBatch: send,
+      sendOne: (entry) => send([entry])
+    });
+    for (const outcome of outcomes) {
+      if (outcome.ok) continue;
+      for (const object of outcome.item.objects) fail(object, outcome.error?.message ?? String(outcome.error));
     }
   };
 

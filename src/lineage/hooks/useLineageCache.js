@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 
 import { useResolveTabId } from '@/hooks/useResolveTabId';
+import { promisePool } from '@/utils/promisePool';
 
 import {
   convertToGraph,
@@ -148,22 +149,19 @@ export function useLineageCache() {
       for (let round = 0; round < MAX_ROUNDS && seeds.length > 0; round++) {
         const present = new Set(Object.keys(rawCacheRef.current));
 
-        const queue = [...seeds];
         for (const seed of seeds) requested.add(toMapKey(seed.type, seed.id));
 
         // A traversal request returns nothing until it returns everything, so
         // this stage can only name what it is doing, not count it.
         report({ phase: 'tracing' }, true);
 
-        const workers = Array.from({ length: CONCURRENCY }, async () => {
-          while (queue.length > 0) {
-            const seed = queue.shift();
-            if (!seed) return;
+        await promisePool(
+          seeds.map((seed) => async () => {
             const response = await getLineage(seed.type, seed.id, FULL_DEPTH, resolvedTabId).catch(() => null);
             if (response) mergeLineageInto(rawCacheRef.current, response);
-          }
-        });
-        await Promise.allSettled(workers);
+          }),
+          { concurrency: CONCURRENCY }
+        );
 
         let latest = null;
         await enrichMetadata(rawCacheRef.current, resolvedTabId, present, (done, total) => {

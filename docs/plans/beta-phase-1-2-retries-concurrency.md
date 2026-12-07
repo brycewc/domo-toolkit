@@ -4,8 +4,8 @@ published: false
 
 # Beta Phase 1.2: Retries and Concurrency
 
-Status: planned, not started. Inventory done 2026-10-02 on branch `1.8.0`, after 1.1 landed
-(`e6e18d8`). Parent: [beta-phase-1-shared-fixes.md](beta-phase-1-shared-fixes.md) section 1.2.
+Status: implemented on branch `2.0.0` (steps 1 to 7), with Q1 to Q3 resolved as recommended. Step 9 browser
+verification is still to run. Inventory done 2026-10-02 on branch `1.8.0`, after 1.1 landed (`e6e18d8`). Parent: [beta-phase-1-shared-fixes.md](beta-phase-1-shared-fixes.md) section 1.2.
 Review finding addressed: "Scale" in [beta-graduation-review.md](beta-graduation-review.md).
 
 ## Context

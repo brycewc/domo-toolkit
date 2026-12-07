@@ -224,6 +224,7 @@ export async function getVersionDefinition(modelId, versionNumber, tabId = null)
       if (!response.ok) {
         const error = new Error(`HTTP ${response.status}`);
         error.status = response.status;
+        error.retryAfter = response.headers.get('Retry-After');
         throw error;
       }
       return response.json();

@@ -1,4 +1,7 @@
 import { executeInPage } from '@/utils/executeInPage';
+import { swapOwnersInChunks } from '@/utils/ownerSwap';
+import { requestInPage } from '@/utils/requestInPage';
+import { RETRY_SAFE, withRetry } from '@/utils/retry';
 
 /**
  * Extract the objects referenced by an App Studio page's layout. A FORM or
@@ -127,9 +130,7 @@ export async function getQueuesForPage({ queueWidgetRefs, tabId = null }) {
             const response = await fetch(`/api/queues/v1/widget/${ref.id}`);
             if (!response.ok) return null;
             const widget = await response.json();
-            return widget.queueId
-              ? { contentType: ref.contentType, id: widget.queueId, queueWidgetId: ref.id }
-              : null;
+            return widget.queueId ? { contentType: ref.contentType, id: widget.queueId, queueWidgetId: ref.id } : null;
           } catch {
             return null;
           }
@@ -254,7 +255,7 @@ export async function getWorkflowsForPage({ tabId = null, workflowModelRefs, wor
 /**
  * Share App Studio apps or Worksheets with a user. Callers pass app IDs for
  * `DATA_APP`/`WORKSHEET`, or parent app IDs for their views. A failed request
- * fails every app in the batch.
+ * throws for every app in the batch, with its `status` set.
  * @param {Object} params
  * @param {Array<string|number>} params.appIds - The app IDs to share
  * @param {number} params.userId - The user ID to share with
@@ -263,27 +264,22 @@ export async function getWorkflowsForPage({ tabId = null, workflowModelRefs, wor
  */
 export async function shareStudioApps({ appIds, tabId = null, userId }) {
   if (!appIds.length) return { failures: [] };
-  const result = await executeInPage(
-    async (appIds, userId) => {
-      const response = await fetch('/api/content/v1/dataapps/share?sendEmail=false', {
-        body: JSON.stringify({
-          dataAppIds: appIds,
-          message: 'I thought you might find this interesting.',
-          recipients: [{ id: userId, type: 'user' }]
-        }),
-        headers: { 'Content-Type': 'application/json' },
-        method: 'POST'
-      });
-      if (!response.ok) return { error: `HTTP ${response.status}`, ok: false };
-      return { ok: true };
-    },
-    [appIds, userId],
-    tabId
+  await withRetry(
+    () =>
+      requestInPage(
+        '/api/content/v1/dataapps/share?sendEmail=false',
+        {
+          body: {
+            dataAppIds: appIds,
+            message: 'I thought you might find this interesting.',
+            recipients: [{ id: userId, type: 'user' }]
+          },
+          method: 'POST'
+        },
+        tabId
+      ),
+    { profile: RETRY_SAFE }
   );
-  if (!result?.ok) {
-    const error = result?.error || 'Failed to share app';
-    return { failures: appIds.map((id) => ({ error, id })) };
-  }
   return { failures: [] };
 }
 
@@ -399,51 +395,17 @@ function searchOwnedDataApps(ownerId, entity, tabId, ownerType = 'USER') {
  * @returns {Promise<{errors: Array, failed: number, succeeded: number}>}
  */
 function transferDataApps(ids, fromOwnerId, toOwnerId, tabId, ownerType = 'USER') {
-  return executeInPage(
-    async (ids, fromOwnerId, toOwnerId, ownerType) => {
-      try {
-        // Add new owner
-        const addResponse = await fetch('/api/content/v1/dataapps/bulk/owners', {
-          body: JSON.stringify({
-            entityIds: ids,
-            note: '',
-            owners: [{ id: parseInt(toOwnerId), type: ownerType }],
-            sendEmail: false
-          }),
-          headers: { 'Content-Type': 'application/json' },
-          method: 'PUT'
-        });
-        if (!addResponse.ok) {
-          const error = new Error(`HTTP ${addResponse.status}`);
-          error.status = addResponse.status;
-          throw error;
-        }
-
-        // Remove old owner
-        const removeResponse = await fetch('/api/content/v1/dataapps/bulk/owners/remove', {
-          body: JSON.stringify({
-            entityIds: ids,
-            owners: [{ id: fromOwnerId, type: ownerType }]
-          }),
-          headers: { 'Content-Type': 'application/json' },
-          method: 'POST'
-        });
-        if (!removeResponse.ok) {
-          const error = new Error(`HTTP ${removeResponse.status}`);
-          error.status = removeResponse.status;
-          throw error;
-        }
-
-        return { errors: [], failed: 0, succeeded: ids.length };
-      } catch (error) {
-        return {
-          errors: ids.map((id) => ({ error: error.message, id })),
-          failed: ids.length,
-          succeeded: 0
-        };
-      }
-    },
-    [ids, fromOwnerId, toOwnerId, ownerType],
+  return swapOwnersInChunks(ids, {
+    add: (chunk) => ({
+      body: { entityIds: chunk, note: '', owners: [{ id: parseInt(toOwnerId), type: ownerType }], sendEmail: false },
+      method: 'PUT',
+      url: '/api/content/v1/dataapps/bulk/owners'
+    }),
+    remove: (chunk) => ({
+      body: { entityIds: chunk, owners: [{ id: fromOwnerId, type: ownerType }] },
+      method: 'POST',
+      url: '/api/content/v1/dataapps/bulk/owners/remove'
+    }),
     tabId
-  );
+  });
 }
