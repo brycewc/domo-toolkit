@@ -221,6 +221,9 @@ export function ActionButtons({
                 {availableActions.has('getCards') && (
                   <GetCards currentContext={currentContext} isDisabled={!isDomoPage} onStatusUpdate={onStatusUpdate} />
                 )}
+                {availableActions.has('getViewInputs') && (
+                  <GetViewInputs currentContext={currentContext} isDisabled={!isDomoPage} onStatusUpdate={onStatusUpdate} />
+                )}
                 {availableActions.has('getDatasets') && (
                   <GetDatasets currentContext={currentContext} isDisabled={!isDomoPage} onStatusUpdate={onStatusUpdate} />
                 )}
@@ -244,9 +247,6 @@ export function ActionButtons({
                 )}
                 {availableActions.has('getUsage') && (
                   <GetUsage currentContext={currentContext} isDisabled={!isDomoPage} onStatusUpdate={onStatusUpdate} />
-                )}
-                {availableActions.has('getViewInputs') && (
-                  <GetViewInputs currentContext={currentContext} isDisabled={!isDomoPage} onStatusUpdate={onStatusUpdate} />
                 )}
                 {availableActions.has('viewLineage') && (
                   <ViewLineage currentContext={currentContext} onStatusUpdate={onStatusUpdate} />
