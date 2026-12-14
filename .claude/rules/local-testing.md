@@ -100,11 +100,15 @@ rsync -a \
   --exclude 'Cache/' --exclude 'Code Cache/' --exclude 'GPUCache/' --exclude 'DawnCache/' \
   --exclude 'DawnGraphiteCache/' --exclude 'DawnWebGPUCache/' --exclude 'GrShaderCache/' --exclude 'ShaderCache/' \
   --exclude 'Service Worker/' --exclude 'blob_storage/' --exclude 'Sessions/' --exclude 'Session Storage/' \
+  --exclude 'EncryptedBookmarks2*' \
   "$SRC/Default/" "$DST/Default/"
 cp "$SRC/Local State" "$DST/Local State"
 ```
 
-The exclusions drop caches and the saved tab set, taking 2.2G down to about 550M. Three consequences worth knowing:
+The exclusions drop caches and the saved tab set, taking 2.2G down to about 550M. Five consequences worth knowing:
+
+- **Favorites come from the plain `Bookmarks` file, so the encrypted copy is excluded.** Edge Dev 161 silently loaded zero favorites from a copied `EncryptedBookmarks2` even though `Bookmarks` held them all; with it absent, Edge loads `Bookmarks` and rewrites the encrypted copy itself.
+- **Copying a non-`Default` profile** (such as `Profile 2`) means syncing it into `$DST/Default/` and trimming the copied `Local State`'s `profile.info_cache` to a single `Default` entry, with `last_used` set to `Default`, or Edge Dev lists profile directories that do not exist.
 
 - **Logins survive the channel change.** Edge Dev reuses stable's `Microsoft Edge Safe Storage` keychain item rather than creating its own, so copied cookies and passwords decrypt and the Domo session comes with them. A copy into a Chrome-based profile would not decrypt, since the keychain item differs.
 - **`--disable-sync` is in the launcher for this reason.** The copy carries the signed-in profile, and without that flag the debug profile's drift would sync back into the everyday browser through the account.
@@ -147,6 +151,7 @@ Assume a dev server is live on `31573` and the unpacked `dist/` is loaded in Chr
 
 - **Don't run `yarn build` to "test" a change.** HMR has already applied your edit to every surface; verify via ESLint plus the running dev server, not a production build. Reserve `yarn build` / `yarn release` for actually cutting a release.
 - **Both `yarn dev` and `yarn build` write to `dist/`.** Running a production build into `dist/` while the dev server is serving it corrupts the CRXJS dev loader: it rewrites each surface's `index.html` into a tiny loader that boots from the dev server, and bundled `assets/` written over that leave the loader referencing files that don't line up, so the popup/side panel render `"An unknown error occurred. Failed to load the script."` If a surface ever shows that error, suspect a polluted `dist/`: stop everything, `rm -rf dist`, then run a single mode.
+- **CRXJS 3.0.0 is patched** (`.yarn/patches/`) so its dev service worker builds the dev-server URL fresh instead of rewriting the `chrome-extension:` URL's protocol, which Chromium 160+ ignores, making every extension page fail with `ERR_FAILED` ([crxjs/chrome-extension-tools#1261](https://github.com/crxjs/chrome-extension-tools/issues/1261)). Drop the patch once a CRXJS release fixes it.
 
 ### What still can't run on localhost at all
 

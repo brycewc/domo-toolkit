@@ -252,7 +252,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@crxjs/vite-plugin@npm:^3.0.0":
+"@crxjs/vite-plugin@npm:3.0.0":
   version: 3.0.0
   resolution: "@crxjs/vite-plugin@npm:3.0.0"
   dependencies:
@@ -273,6 +273,30 @@ __metadata:
   peerDependencies:
     vite: ^3.0.0 || ^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0
   checksum: 10c0/f06c302dafda0ba973bd14ad48991717db10df6ac7af67260ce04db28fef367e7f96eb58b1b4d7ef294cad1ec4b2043eee5564489cbaa2efa1571ca383db2b1c
+  languageName: node
+  linkType: hard
+
+"@crxjs/vite-plugin@patch:@crxjs/vite-plugin@npm%3A3.0.0#~/.yarn/patches/@crxjs-vite-plugin-npm-3.0.0-b594c73bfd.patch":
+  version: 3.0.0
+  resolution: "@crxjs/vite-plugin@patch:@crxjs/vite-plugin@npm%3A3.0.0#~/.yarn/patches/@crxjs-vite-plugin-npm-3.0.0-b594c73bfd.patch::version=3.0.0&hash=ba191e"
+  dependencies:
+    "@webcomponents/custom-elements": "npm:^1.5.0"
+    acorn-walk: "npm:^8.3.5"
+    convert-source-map: "npm:^2.0.0"
+    debug: "npm:^4.4.3"
+    es-module-lexer: "npm:^0.10.0"
+    fs-extra: "npm:^11.3.5"
+    jsesc: "npm:^3.0.2"
+    magic-string: "npm:^0.30.12"
+    node-html-parser: "npm:^7.1.0"
+    pathe: "npm:^2.0.1"
+    picocolors: "npm:^1.1.1"
+    rollup: "npm:2.80.0"
+    rxjs: "npm:7.5.7"
+    tinyglobby: "npm:^0.2.17"
+  peerDependencies:
+    vite: ^3.0.0 || ^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0
+  checksum: 10c0/a302f3c4857554be78eefd9d62302e4fb9be085b9abc8dc5baccd75d6ef9519f9f73f662eb69e4ca35833e450e382f9305d147be4db42ff7c5b192dc1dd937fc
   languageName: node
   linkType: hard
 
@@ -2215,7 +2239,7 @@ __metadata:
   resolution: "domo-toolkit@workspace:."
   dependencies:
     "@babel/core": "npm:^7.29.7"
-    "@crxjs/vite-plugin": "npm:^3.0.0"
+    "@crxjs/vite-plugin": "patch:@crxjs/vite-plugin@npm%3A3.0.0#~/.yarn/patches/@crxjs-vite-plugin-npm-3.0.0-b594c73bfd.patch"
     "@dagrejs/dagre": "npm:^3.1.1"
     "@eslint/js": "npm:^10.0.1"
     "@heroui/react": "npm:^3.2.7"
