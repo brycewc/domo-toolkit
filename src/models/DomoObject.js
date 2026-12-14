@@ -47,7 +47,7 @@ export class DomoObject {
       throw new Error(`Unknown object type: ${type}`);
     }
 
-    this.parent = this.toParentObject(parent ?? this.objectType.resolveParentFromData(this));
+    this.parent = this.toParentObject(parent) ?? this.toParentObject(this.objectType.resolveParentFromData(this));
     this.url = this.buildSyncUrl();
   }
 
@@ -78,7 +78,7 @@ export class DomoObject {
   // Falls back to `originalUrl` when a placeholder stays unfilled.
   buildSyncUrl() {
     if (!this.objectType.hasUrl()) return null;
-    if (this.requiresParentForUrl() && !this.parent) return null;
+    if (this.requiresParentForUrl() && !this.parent && !this.objectType.hasParentlessUrl()) return null;
 
     let builtUrl = this.objectType.buildObjectUrl(this.baseUrl, this.id, this.parent, this.metadata);
     if (builtUrl.includes('{') && this.originalUrl) {
@@ -134,8 +134,9 @@ export class DomoObject {
       }
     }
 
+    const parentlessUrl = this.buildSyncUrl();
     this.parent = this.toParentObject(resolved);
-    if (this.parent && !this.url) this.url = this.buildSyncUrl();
+    if (this.parent && (!this.url || this.url === parentlessUrl)) this.url = this.buildSyncUrl();
     return this.parent;
   }
 
